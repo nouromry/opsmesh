@@ -65,6 +65,7 @@ class Chaos(BaseModel):
 
 STATE = Chaos()
 _leak: list[bytes] = []
+LEAK_CAP_BYTES = 512 * 1024 * 1024  # far above the 100MB alert, but never enough to exhaust the host
 
 app = FastAPI(title=f"shoplite-{SERVICE}")
 
@@ -102,7 +103,7 @@ async def observe(request: Request, call_next):
 async def apply_chaos() -> None:
     if STATE.latency_ms:
         await asyncio.sleep(STATE.latency_ms / 1000 * random.uniform(0.8, 1.2))
-    if STATE.memory_leak_mb_per_req:
+    if STATE.memory_leak_mb_per_req and sum(len(b) for b in _leak) < LEAK_CAP_BYTES:
         _leak.append(b"x" * int(STATE.memory_leak_mb_per_req * 1024 * 1024))
         MEM.labels(SERVICE).set(sum(len(b) for b in _leak))
     if STATE.error_rate and random.random() < STATE.error_rate:

@@ -30,6 +30,16 @@ def test_metrics_exposed():
     assert "http_requests_total" in body and "shop_build_info" in body
 
 
+def test_memory_leak_is_capped(monkeypatch):
+    monkeypatch.setattr(shop, "LEAK_CAP_BYTES", 2 * 1024 * 1024)
+    client.post("/chaos", json={"memory_leak_mb_per_req": 1})
+    for _ in range(5):
+        client.get("/api/stock")
+    assert len(shop._leak) == 2
+    client.post("/chaos", json={})
+    assert shop._leak == []
+
+
 def test_chaos_validation():
     assert client.post("/chaos", json={"error_rate": 3}).status_code == 422
 

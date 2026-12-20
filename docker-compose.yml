@@ -1,0 +1,58 @@
+name: opsmesh
+
+x-shop: &shop
+  build: ./services/shop
+  environment: &shop-env
+    LOKI_URL: http://loki:3100
+    VERSION: v1.0.0
+  restart: unless-stopped
+
+services:
+  # ---------- ShopLite: the system the agents will look after ----------
+  frontend:
+    <<: *shop
+    environment: {<<: *shop-env, SERVICE: frontend, DOWNSTREAM: "http://checkout:8000"}
+    ports: ["8000:8000"]
+  checkout:
+    <<: *shop
+    environment: {<<: *shop-env, SERVICE: checkout, DOWNSTREAM: "http://inventory:8000"}
+    ports: ["8001:8000"]
+  inventory:
+    <<: *shop
+    environment: {<<: *shop-env, SERVICE: inventory}
+    ports: ["8002:8000"]
+  loadgen:
+    build: ./loadgen
+    environment: {TARGET: "http://frontend:8000/api/home", RPS: "5"}
+    depends_on: [frontend]
+    restart: unless-stopped
+
+  # ---------- Observability ----------
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes: ["./observability/prometheus:/etc/prometheus:ro"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    ports: ["9090:9090"]
+  loki:
+    image: grafana/loki:3.3.2
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    ports: ["3100:3100"]
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
+    ports: ["3000:3000"]
+
+  # ---------- MCP servers (read-only in Phase 1) ----------
+  metrics-mcp:
+    build: {context: ., dockerfile: mcp_servers/Dockerfile}
+    command: ["python", "-m", "mcp_servers.metrics.server"]
+    environment: {PROMETHEUS_URL: "http://prometheus:9090", PORT: "8101"}
+    ports: ["8101:8101"]
+  logs-mcp:
+    build: {context: ., dockerfile: mcp_servers/Dockerfile}
+    command: ["python", "-m", "mcp_servers.logs.server"]
+    environment: {LOKI_URL: "http://loki:3100", PORT: "8102"}
+    ports: ["8102:8102"]

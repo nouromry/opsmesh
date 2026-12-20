@@ -7,6 +7,18 @@ x-shop: &shop
     VERSION: v1.0.0
   restart: unless-stopped
 
+x-agent: &agent
+  build: {context: ., dockerfile: agents/Dockerfile}
+  image: opsmesh-agents
+  env_file: [{path: .env, required: false}]   # API keys and budgets
+  extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama on the host
+  restart: unless-stopped
+
+# ${LLM_MODEL} here lets a shell variable override .env (used by scripts/eval_scenarios.py --model)
+x-agent-env: &agent-env
+  LLM_MODEL: ${LLM_MODEL:-gemini/gemini-3.8-flash}
+  OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
+
 services:
   # ---------- ShopLite: the system the agents will look after ----------
   frontend:
@@ -56,3 +68,35 @@ services:
     command: ["python", "-m", "mcp_servers.logs.server"]
     environment: {LOKI_URL: "http://loki:3100", PORT: "8102"}
     ports: ["8102:8102"]
+
+  # ---------- AI agents (A2A). Calls are unauthenticated until Phase 4, so localhost only ----------
+  metrics-agent:
+    <<: *agent
+    command: ["python", "-m", "agents.metrics_agent.server"]
+    environment:
+      <<: *agent-env
+      PORT: "8202"
+      PUBLIC_URL: http://metrics-agent:8202
+      METRICS_MCP_URL: http://metrics-mcp:8101/mcp
+    ports: ["127.0.0.1:8202:8202"]
+    depends_on: [metrics-mcp]
+  logs-agent:
+    <<: *agent
+    command: ["python", "-m", "agents.logs_agent.server"]
+    environment:
+      <<: *agent-env
+      PORT: "8203"
+      PUBLIC_URL: http://logs-agent:8203
+      LOGS_MCP_URL: http://logs-mcp:8102/mcp
+    ports: ["127.0.0.1:8203:8203"]
+    depends_on: [logs-mcp]
+  incident-commander:
+    <<: *agent
+    command: ["python", "-m", "agents.commander.server"]
+    environment:
+      <<: *agent-env
+      PORT: "8201"
+      PUBLIC_URL: http://localhost:8201   # called from the host by scripts/investigate.py
+      AGENT_URLS: http://metrics-agent:8202,http://logs-agent:8203
+    ports: ["127.0.0.1:8201:8201"]
+    depends_on: [metrics-agent, logs-agent]

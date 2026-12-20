@@ -1,2 +1,4 @@
-# chaos.sh must keep LF endings, also in a Windows checkout
-*.sh text eol=lf
+# LF everywhere, so shell scripts and manifests work in Linux containers even from a Windows checkout
+* text=auto eol=lf
+*.png binary
+*.exe binary

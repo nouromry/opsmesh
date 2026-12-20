@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "anyio>=4", "fastapi>=0.115", "prometheus_client>=0.21"]
+dev = ["pytest>=8", "anyio>=4", "fastapi>=0.115", "prometheus_client>=0.21", "pyyaml>=6"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,60 @@
+groups:
+  - name: shoplite
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[1m]))
+            / sum by (service) (rate(http_requests_total[1m])) > 0.05
+        for: 30s
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.service }} error rate above 5%"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[1m]))) > 0.5
+        for: 30s
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.service }} p95 latency above 500ms"
+
+      - alert: MemoryLeakSuspected
+        expr: shop_leaked_bytes > 100e6
+        for: 15s
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.service }} is holding more than 100MB of leaked memory"
+
+      - alert: ServiceDown
+        expr: up{job="shoplite"} == 0
+        for: 15s
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+
+  # Kubernetes-only alerts (kube-state-metrics). They never fire in docker-compose lite mode.
+  - name: kubernetes
+    rules:
+      - alert: PodCrashLooping
+        expr: max by (service) (label_replace(kube_pod_container_status_waiting_reason{namespace="shop",reason="CrashLoopBackOff"}, "service", "$1", "container", "(.*)")) > 0
+        for: 15s
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.service }} container is crash-looping"
+
+      - alert: PodOOMKilled
+        expr: |
+          max by (service) (label_replace(
+            (kube_pod_container_status_last_terminated_reason{namespace="shop",reason="OOMKilled"} == 1)
+              and on (namespace, pod, container) increase(kube_pod_container_status_restarts_total{namespace="shop"}[10m]) > 0,
+            "service", "$1", "container", "(.*)")) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.service }} was OOMKilled in the last 10 minutes"
+
+      - alert: DeploymentReplicasUnavailable
+        expr: max by (service) (label_replace(kube_deployment_status_replicas_unavailable{namespace="shop"}, "service", "$1", "deployment", "(.*)")) > 0
+        for: 1m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.service }} has unavailable replicas"

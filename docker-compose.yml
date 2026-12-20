@@ -42,7 +42,9 @@ services:
   # ---------- Observability ----------
   prometheus:
     image: prom/prometheus:v3.1.0
-    volumes: ["./observability/prometheus:/etc/prometheus:ro"]
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./k8s/observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     command: ["--config.file=/etc/prometheus/prometheus.yml"]
     ports: ["9090:9090"]
   loki:

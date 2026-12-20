@@ -1,0 +1,145 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels: {app: frontend, app.kubernetes.io/part-of: shoplite}
+  annotations:
+    kubernetes.io/change-cause: "initial deploy of frontend v1.0.0"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8000"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: frontend
+          image: opsmesh/shop:1.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SERVICE, value: frontend}
+            - {name: VERSION, value: v1.0.0}
+            - {name: LOKI_URL, value: "http://loki.observability:3100"}
+            - {name: DOWNSTREAM, value: "http://checkout:8000"}
+          envFrom:
+            - configMapRef: {name: shop-config}
+          ports: [{name: http, containerPort: 8000}]
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          # The limit makes the leak scenario end in a real OOMKill.
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  labels: {app: frontend}
+spec:
+  selector: {app: frontend}
+  ports: [{name: http, port: 8000, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  labels: {app: checkout, app.kubernetes.io/part-of: shoplite}
+  annotations:
+    kubernetes.io/change-cause: "initial deploy of checkout v1.0.0"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app: checkout}
+  template:
+    metadata:
+      labels: {app: checkout}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8000"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: checkout
+          image: opsmesh/shop:1.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SERVICE, value: checkout}
+            - {name: VERSION, value: v1.0.0}
+            - {name: LOKI_URL, value: "http://loki.observability:3100"}
+            - {name: DOWNSTREAM, value: "http://inventory:8000"}
+          envFrom:
+            - configMapRef: {name: shop-config}
+          ports: [{name: http, containerPort: 8000}]
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          # The limit makes the leak scenario end in a real OOMKill.
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  labels: {app: checkout}
+spec:
+  selector: {app: checkout}
+  ports: [{name: http, port: 8000, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory
+  labels: {app: inventory, app.kubernetes.io/part-of: shoplite}
+  annotations:
+    kubernetes.io/change-cause: "initial deploy of inventory v1.0.0"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app: inventory}
+  template:
+    metadata:
+      labels: {app: inventory}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8000"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: inventory
+          image: opsmesh/shop:1.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SERVICE, value: inventory}
+            - {name: VERSION, value: v1.0.0}
+            - {name: LOKI_URL, value: "http://loki.observability:3100"}
+          envFrom:
+            - configMapRef: {name: shop-config}
+          ports: [{name: http, containerPort: 8000}]
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          # The limit makes the leak scenario end in a real OOMKill.
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory
+  labels: {app: inventory}
+spec:
+  selector: {app: inventory}
+  ports: [{name: http, port: 8000, targetPort: http}]

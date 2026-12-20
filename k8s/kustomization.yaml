@@ -1,0 +1,7 @@
+# Everything OpsMesh runs on the local k3d cluster. Apply with: kubectl apply -k k8s
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - shop
+  - observability

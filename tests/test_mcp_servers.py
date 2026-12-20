@@ -90,6 +90,17 @@ async def test_service_health():
         assert out["error_rate"] == 0.25 and out["rps"] == 12.5 and out["version"] == "v1.0.0"
 
 
+async def test_list_services_on_kubernetes():
+    class KubeProm(FakeProm):
+        async def query(self, promql):
+            return [{"metric": {"instance": "10.42.0.7:8000", "service": "inventory"}, "value": [0, "1"]},
+                    {"metric": {"instance": "10.42.0.9:8000", "service": "inventory"}, "value": [0, "0"]}]
+
+    async with Client(build_metrics(KubeProm())) as c:
+        out = data(await c.call_tool("list_services", {}))
+        assert {"name": "inventory", "up": True} in out["services"]  # one healthy pod is enough
+
+
 async def test_alerts_marked_untrusted():
     async with Client(build_metrics(FakeProm())) as c:
         out = data(await c.call_tool("get_active_alerts", {}))

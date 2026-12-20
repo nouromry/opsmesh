@@ -6,3 +6,5 @@ __pycache__/
 .env
 build/
 dist/
+.cluster-paused
+eval_results.json

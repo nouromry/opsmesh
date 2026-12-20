@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop            # ShopLite: the only namespace agents may ever touch
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability   # Prometheus, kube-state-metrics, Loki, Grafana
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opsmesh         # MCP servers and agents

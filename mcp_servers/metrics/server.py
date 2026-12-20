@@ -40,7 +40,12 @@ def build_server(prom: PromAPI | None = None) -> MCPServer:
     async def list_services() -> dict:
         """List the services this server can report on, with their current scrape status (up/down)."""
         res = await prom.query('up{job="shoplite"}')
-        status = {r["metric"]["instance"].split(":")[0]: r["value"][1] == "1" for r in res}
+        status: dict[str, bool] = {}
+        for r in res:
+            # Kubernetes gives each target a "service" label (instance is a pod IP there);
+            # docker-compose instances are named after the service.
+            name = r["metric"].get("service") or r["metric"].get("instance", "").split(":")[0]
+            status[name] = status.get(name, False) or r["value"][1] == "1"
         return {"services": [{"name": s, "up": status.get(s)} for s in KNOWN_SERVICES]}
 
     @mcp.tool(annotations=READ_ONLY, structured_output=True)

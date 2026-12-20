@@ -2,6 +2,7 @@ global:
   scrape_interval: 5s
   evaluation_interval: 5s
 
+# alerts.yml lives in k8s/observability/prometheus/ (shared with Kubernetes), mounted by docker-compose
 rule_files:
   - /etc/prometheus/alerts.yml
 

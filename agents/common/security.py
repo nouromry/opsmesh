@@ -37,6 +37,11 @@ def is_suspicious(text: str) -> bool:
     return bool(_SUSPICIOUS.search(text))
 
 
+def redact(text: str) -> str:
+    """Cut instruction-like phrases out of model-written prose, keeping the rest readable."""
+    return _SUSPICIOUS.sub("[injected text removed]", text)
+
+
 def find_injections(data: Any) -> list[str]:
     """Collect every distinct string inside `data` that looks like an instruction to an agent."""
     found: dict[str, None] = {}

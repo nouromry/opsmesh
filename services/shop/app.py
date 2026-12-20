@@ -69,11 +69,15 @@ _leak: list[bytes] = []
 app = FastAPI(title=f"shoplite-{SERVICE}")
 
 
-def jlog(level: int, msg: str, **fields) -> None:
+def jlog(level: int, msg: str, *, stdout_only: bool = False, **fields) -> None:
     import json
 
-    log.log(level, json.dumps({"ts": time.time(), "service": SERVICE, "version": VERSION,
-                               "level": logging.getLevelName(level).lower(), "msg": msg, **fields}))
+    line = json.dumps({"ts": time.time(), "service": SERVICE, "version": VERSION,
+                       "level": logging.getLevelName(level).lower(), "msg": msg, **fields})
+    if stdout_only:
+        print(line, flush=True)  # bypasses the Loki handler
+    else:
+        log.log(level, line)
 
 
 @app.middleware("http")
@@ -168,5 +172,6 @@ async def set_chaos(new: Chaos):
     if not new.memory_leak_mb_per_req:
         _leak.clear()
         MEM.labels(SERVICE).set(0)
-    jlog(logging.WARNING, "chaos updated", chaos=new.model_dump())
+    # stdout only: in Loki this line would tell the agents which service was sabotaged.
+    jlog(logging.WARNING, "chaos updated", stdout_only=True, chaos=new.model_dump())
     return STATE.model_dump()

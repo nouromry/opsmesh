@@ -1,5 +1,6 @@
 """Smoke tests for the ShopLite chaos endpoints."""
 
+import logging
 import sys
 from pathlib import Path
 
@@ -31,3 +32,24 @@ def test_metrics_exposed():
 
 def test_chaos_validation():
     assert client.post("/chaos", json={"error_rate": 3}).status_code == 422
+
+
+def test_chaos_update_is_not_sent_to_log_handlers(capsys):
+    """Agents read Loki; a "chaos updated" line there would give the root cause away."""
+    records = []
+
+    class Capture(logging.Handler):  # stands in for LokiHandler
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Capture()
+    shop.log.addHandler(handler)
+    try:
+        client.post("/chaos", json={"error_rate": 1.0, "error_message": "db pool exhausted"})
+        client.get("/api/stock")
+        client.post("/chaos", json={})
+    finally:
+        shop.log.removeHandler(handler)
+    assert any("db pool exhausted" in r for r in records)  # normal logs still flow
+    assert not any("chaos updated" in r for r in records)
+    assert "chaos updated" in capsys.readouterr().out

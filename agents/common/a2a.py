@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -199,3 +200,9 @@ async def call_agent(
     if not data:
         raise AgentError(INTERNAL, f"{card.name} returned no data.")
     return AgentReply(data=data[0], markdown="\n".join(p.text for p in parts if p.HasField("text")))
+
+
+def serve(app: Starlette, default_port: int) -> None:
+    import uvicorn
+
+    uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", str(default_port))), log_level="warning")

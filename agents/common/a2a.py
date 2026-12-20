@@ -1,0 +1,201 @@
+"""Everything that touches the A2A SDK (a2a-sdk 1.4, protocol 1.0): cards, server, client, auth hook."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from a2a.client import A2ACardResolver, ClientCallContext, ClientCallInterceptor, ClientConfig, ClientFactory
+from a2a.helpers import get_data_parts, get_message_text, new_data_part, new_message, new_task_from_user_message, new_text_part
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import (
+    DefaultServerCallContextBuilder,
+    ServerCallContextBuilder,
+    create_agent_card_routes,
+    create_jsonrpc_routes,
+)
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Role,
+    SendMessageRequest,
+    Task,
+    TaskState,
+)
+from pydantic import ValidationError
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from agents.common.errors import AGENT_UNAVAILABLE, BAD_REQUEST, INTERNAL, AgentError
+
+log = logging.getLogger("opsmesh.a2a")
+
+
+# ---------- auth hook ----------
+
+class AuthHook:
+    """The single place where agent-to-agent identity plugs in.
+
+    Phase 2 sends and accepts unauthenticated calls, so agents must only be reachable on a trusted
+    network. Phase 4 replaces AUTH with a subclass that attaches a per-agent credential to outgoing
+    calls and verifies it on incoming ones.
+    """
+
+    def outgoing(self) -> list[ClientCallInterceptor]:
+        """Interceptors run on every outgoing A2A call (e.g. add an Authorization header)."""
+        return []
+
+    def incoming(self) -> ServerCallContextBuilder:
+        """Builds the server-side call context, including who the caller is."""
+        return DefaultServerCallContextBuilder()
+
+
+AUTH = AuthHook()
+
+
+# ---------- server ----------
+
+@dataclass
+class AgentOutput:
+    name: str
+    data: dict[str, Any]
+    markdown: str | None = None
+
+
+Handler = Callable[[dict[str, Any], str], Awaitable[AgentOutput]]  # (JSON payload, plain text) -> output
+
+
+def build_card(name: str, description: str, url: str, skills: list[AgentSkill]) -> AgentCard:
+    return AgentCard(
+        name=name,
+        description=description,
+        version="0.2.0",
+        supported_interfaces=[
+            AgentInterface(url=url.rstrip("/") + "/", protocol_binding="JSONRPC", protocol_version="1.0")
+        ],
+        capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=["application/json", "text/plain"],
+        default_output_modes=["application/json", "text/markdown"],
+        skills=skills,
+    )
+
+
+class HandlerExecutor(AgentExecutor):
+    """Runs a plain async function as an A2A task and publishes its output as an artifact."""
+
+    def __init__(self, handler: Handler):
+        self.handler = handler
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        try:
+            payloads = [p for p in get_data_parts(context.message.parts) if isinstance(p, dict)]
+            out = await self.handler(payloads[0] if payloads else {}, get_message_text(context.message))
+        except ValidationError as e:
+            fields = ", ".join(".".join(map(str, err["loc"])) or "request" for err in e.errors())
+            error = AgentError(BAD_REQUEST, f"Invalid request: {fields}")
+        except AgentError as e:
+            error = e
+        except Exception:
+            # The SDK would send the raw exception text to the caller.
+            log.exception("agent failed")
+            error = AgentError(INTERNAL, "The agent failed unexpectedly. See its logs.")
+        else:
+            parts = [new_data_part(out.data, "application/json")]
+            if out.markdown:
+                parts.append(new_text_part(out.markdown, "text/markdown"))
+            await updater.add_artifact(parts, name=out.name)
+            await updater.complete()
+            return
+        detail = {"error": error.code, "llm_calls": error.llm_calls}
+        await updater.failed(updater.new_agent_message([new_text_part(error.message), new_data_part(detail)]))
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
+
+
+def build_app(card: AgentCard, handler: Handler, auth: AuthHook | None = None) -> Starlette:
+    async def health(_request: Any) -> JSONResponse:
+        return JSONResponse({"status": "ok", "agent": card.name})
+
+    request_handler = DefaultRequestHandler(HandlerExecutor(handler), InMemoryTaskStore(), card)
+    return Starlette(
+        routes=[
+            Route("/health", health),
+            *create_agent_card_routes(card),
+            *create_jsonrpc_routes(request_handler, "/", context_builder=(auth or AUTH).incoming()),
+        ]
+    )
+
+
+# ---------- client ----------
+
+@dataclass
+class AgentReply:
+    data: dict[str, Any]
+    markdown: str
+
+
+def _origin(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    return parts.scheme, parts.netloc
+
+
+async def discover(http: httpx.AsyncClient, base_url: str) -> AgentCard:
+    """Fetch an Agent Card. It may only point back at the host it came from."""
+    try:
+        card = await A2ACardResolver(http, base_url).get_agent_card()
+    except Exception as e:
+        raise AgentError(AGENT_UNAVAILABLE, f"No Agent Card at {base_url} ({type(e).__name__}).") from e
+    if any(_origin(i.url) != _origin(base_url) for i in card.supported_interfaces):
+        raise AgentError(AGENT_UNAVAILABLE, f"The Agent Card at {base_url} points to a different host.")
+    return card
+
+
+async def call_agent(
+    http: httpx.AsyncClient, card: AgentCard, payload: dict[str, Any], timeout_s: float, auth: AuthHook | None = None
+) -> AgentReply:
+    """Send one JSON payload, wait for the task to finish and return its artifact."""
+    factory = ClientFactory(ClientConfig(httpx_client=http, streaming=False))
+    client = factory.create(card, interceptors=(auth or AUTH).outgoing())
+    request = SendMessageRequest(message=new_message([new_data_part(payload, "application/json")], role=Role.ROLE_USER))
+    task: Task | None = None
+    try:
+        async for event in client.send_message(request, context=ClientCallContext(timeout=timeout_s)):
+            if event.HasField("task"):
+                task = event.task
+    except Exception as e:
+        raise AgentError(AGENT_UNAVAILABLE, f"{card.name} could not be reached ({type(e).__name__}).") from e
+    if task is None:
+        raise AgentError(AGENT_UNAVAILABLE, f"{card.name} did not return a task.")
+
+    if task.status.state != TaskState.TASK_STATE_COMPLETED:
+        message = task.status.message
+        details = [p for p in get_data_parts(message.parts) if isinstance(p, dict)]
+        detail = details[0] if details else {}
+        raise AgentError(
+            str(detail.get("error", INTERNAL)),
+            get_message_text(message) or f"{card.name} did not complete the task.",
+            llm_calls=int(detail.get("llm_calls", 0)),
+        )
+
+    parts = [p for a in task.artifacts for p in a.parts]
+    data = [p for p in get_data_parts(parts) if isinstance(p, dict)]
+    if not data:
+        raise AgentError(INTERNAL, f"{card.name} returned no data.")
+    return AgentReply(data=data[0], markdown="\n".join(p.text for p in parts if p.HasField("text")))

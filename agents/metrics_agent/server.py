@@ -31,7 +31,8 @@ How to work:
 3. For latency, find the deepest slow service: if a service is slow but the one it calls is fast, \
 the slow service is the origin.
 4. Check leaked_bytes too. A value that is high or growing means a memory leak in that service, \
-even when error rates look normal."""
+even when error rates look normal.
+5. A null error_rate means no failed requests, and a null leaked_bytes means no leak. Both are healthy."""
 
 
 def build(llm: LLM | None = None, mcp_target: Any = None, url: str | None = None, budget: Budget | None = None) -> Starlette:

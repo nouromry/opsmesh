@@ -13,7 +13,7 @@ from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
-from mcp_servers.common import KNOWN_SERVICES, READ_ONLY, check_service, untrusted
+from mcp_servers.common import KNOWN_SERVICES, READ_ONLY, ToolInputError, check_service, untrusted
 from mcp_servers.logs.loki_client import LokiAPI, LokiClient
 
 MAX_MINUTES = 60
@@ -24,7 +24,7 @@ MAX_LINE = 500  # truncate long lines so one huge log can't flood the agent's co
 def _logql_string(s: str) -> str:
     """Escape a value for use inside a LogQL double-quoted string."""
     if len(s) > 100:
-        raise ValueError("search text longer than 100 chars")
+        raise ToolInputError("search text longer than 100 chars")
     return json.dumps(s)  # JSON string escaping matches LogQL's Go-style quoting
 
 

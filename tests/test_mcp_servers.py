@@ -113,6 +113,7 @@ async def test_service_name_injection_rejected(bad):
     async with Client(build_metrics(prom)) as c:
         res = await c.call_tool("get_service_health", {"service": bad})
         assert res.is_error
+        assert "service" in res.content[0].text  # the model is told why, so it can correct itself
         assert prom.queries == []  # nothing reached Prometheus
 
 

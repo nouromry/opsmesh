@@ -8,7 +8,7 @@ import re
 
 from mcp.server.mcpserver import MCPServer
 
-from mcp_servers.common import KNOWN_SERVICES, READ_ONLY, check_service, untrusted
+from mcp_servers.common import KNOWN_SERVICES, READ_ONLY, ToolInputError, check_service, untrusted
 from mcp_servers.metrics.prom_client import PrometheusClient, PromAPI
 
 MAX_PROMQL_LEN = 500
@@ -122,17 +122,17 @@ def build_server(prom: PromAPI | None = None) -> MCPServer:
 def _check_window(window: str) -> None:
     m = _RANGE_RE.fullmatch(f"[{window}]")
     if not m or int(m.group(1)) * _UNIT_S[m.group(2)] > _MAX_RANGE_S:
-        raise ValueError("window must look like 30s, 2m, 1h and be at most 1h")
+        raise ToolInputError("window must look like 30s, 2m, 1h and be at most 1h")
 
 
 def _check_promql(promql: str) -> None:
     if not promql.strip():
-        raise ValueError("empty query")
+        raise ToolInputError("empty query")
     if len(promql) > MAX_PROMQL_LEN:
-        raise ValueError(f"query longer than {MAX_PROMQL_LEN} chars")
+        raise ToolInputError(f"query longer than {MAX_PROMQL_LEN} chars")
     for num, unit in _RANGE_RE.findall(promql):
         if int(num) * _UNIT_S[unit] > _MAX_RANGE_S:
-            raise ValueError("range selectors are limited to 1h")
+            raise ToolInputError("range selectors are limited to 1h")
 
 
 def main() -> None:

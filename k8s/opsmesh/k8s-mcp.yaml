@@ -1,0 +1,95 @@
+# k8s-mcp: the only component that can change anything in the cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-mcp
+---
+# Defence in depth behind the code's own limits: namespace "shop" only, the verbs the tools need,
+# and no delete or create verb. scripts/check_rbac.sh proves it on a live cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8s-mcp
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, patch]   # restart, rollback, scale and limits are all patches
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: k8s-mcp}
+subjects:
+  - {kind: ServiceAccount, name: k8s-mcp, namespace: opsmesh}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-mcp
+  labels: {app: k8s-mcp}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: k8s-mcp}
+  template:
+    metadata:
+      labels: {app: k8s-mcp}
+    spec:
+      serviceAccountName: k8s-mcp
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: k8s-mcp
+          image: opsmesh/mcp:0.3.0
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, mcp_servers.k8s.server]
+          env:
+            - {name: READ_PORT, value: "8103"}   # read tools only
+            - {name: PORT, value: "8104"}        # read + two-step write tools
+            - name: K8S_MCP_CONFIRM_KEY          # HMAC key for confirm tokens; created by cluster_up.sh
+              valueFrom: {secretKeyRef: {name: k8s-mcp-confirm-key, key: key}}
+          ports:
+            - {name: read, containerPort: 8103}
+            - {name: write, containerPort: 8104}
+          resources:
+            requests: {cpu: 10m, memory: 80Mi}
+            limits: {memory: 160Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8s-mcp
+spec:
+  selector: {app: k8s-mcp}
+  ports:
+    - {name: read, port: 8103, targetPort: read}
+    - {name: write, port: 8104, targetPort: write}
+---
+# Only agent pods reach k8s-mcp, and only pods labelled k8s-write reach the write port. While the
+# four agents share one pod, that pod has both labels; split them and only remediation keeps k8s-write.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8s-mcp
+spec:
+  podSelector: {matchLabels: {app: k8s-mcp}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {opsmesh.io/agent: "true"}}
+      ports: [{port: 8103}]
+    - from:
+        - podSelector: {matchLabels: {opsmesh.io/k8s-write: "true"}}
+      ports: [{port: 8104}]

@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metrics-mcp
+  labels: {app: metrics-mcp}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: metrics-mcp}
+  template:
+    metadata:
+      labels: {app: metrics-mcp}
+    spec:
+      automountServiceAccountToken: false   # needs no Kubernetes API access at all
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: metrics-mcp
+          image: opsmesh/mcp:0.3.0
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, mcp_servers.metrics.server]
+          env:
+            - {name: PROMETHEUS_URL, value: "http://prometheus.observability:9090"}
+            - {name: PORT, value: "8101"}
+          ports: [{name: mcp, containerPort: 8101}]
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: metrics-mcp
+spec:
+  selector: {app: metrics-mcp}
+  ports: [{name: mcp, port: 8101, targetPort: mcp}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logs-mcp
+  labels: {app: logs-mcp}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: logs-mcp}
+  template:
+    metadata:
+      labels: {app: logs-mcp}
+    spec:
+      automountServiceAccountToken: false   # needs no Kubernetes API access at all
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: logs-mcp
+          image: opsmesh/mcp:0.3.0
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, mcp_servers.logs.server]
+          env:
+            - {name: LOKI_URL, value: "http://loki.observability:3100"}
+            - {name: PORT, value: "8102"}
+          ports: [{name: mcp, containerPort: 8102}]
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logs-mcp
+spec:
+  selector: {app: logs-mcp}
+  ports: [{name: mcp, port: 8102, targetPort: mcp}]

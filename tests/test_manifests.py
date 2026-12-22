@@ -74,6 +74,20 @@ def test_rbac_is_namespaced_and_never_deletes():
     for path, rule in rules:
         assert not {"delete", "deletecollection", "*"} & set(rule["verbs"]), path
         assert "*" not in rule["resources"] and "secrets" not in rule["resources"], path
+        assert "create" not in rule["verbs"] and "pods/exec" not in rule["resources"], path
+
+
+def test_only_k8s_mcp_may_patch_and_only_deployments():
+    writers = [(p, r) for p, o in objects() if o["kind"] == "Role" for r in o["rules"]
+               if set(r["verbs"]) - {"get", "list", "watch"}]
+    assert [(p, r["resources"], r["verbs"]) for p, r in writers] == [
+        ("opsmesh/k8s-mcp.yaml", ["deployments"], ["get", "list", "watch", "patch"])]
+
+
+def test_write_port_is_fenced_by_a_network_policy():
+    (policy,) = [o for _, o in objects() if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "k8s-mcp"]
+    rules = {r["ports"][0]["port"]: r["from"][0]["podSelector"]["matchLabels"] for r in policy["spec"]["ingress"]}
+    assert rules == {8103: {"opsmesh.io/agent": "true"}, 8104: {"opsmesh.io/k8s-write": "true"}}
 
 
 @pytest.mark.parametrize("alert", [

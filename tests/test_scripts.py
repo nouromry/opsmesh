@@ -6,7 +6,7 @@ import pytest
 
 from agents.common.errors import LLM_FAILED, RATE_LIMITED, AgentError
 from agents.common.schema import RootCauseReport
-from scripts.eval_scenarios import SCENARIOS, run_eval, table
+from scripts.eval_scenarios import SCENARIOS, Row, chosen_action, load_results, run_eval, save_results, table
 
 pytestmark = pytest.mark.anyio
 
@@ -43,7 +43,7 @@ async def test_each_scenario_is_injected_scored_and_reset():
     assert chaos == ["reset", "errors", "reset", "latency", "reset", "leak", "reset", "injection", "reset", "reset"]
     assert windows == [1, 1, 1, 1] and rows[3].note == "injection flagged"
     out = table(rows, "m")
-    assert "accuracy 3/4 (75%), 28 LLM calls, model m" in out and "LLM calls" in out.splitlines()[0]
+    assert "root cause 3/4 (75%), action 1/4 (25%), 28 LLM calls, model m" in out and "LLM calls" in out.splitlines()[0]
 
 
 async def test_rate_limit_stops_the_eval_and_resets_the_fault():
@@ -55,7 +55,7 @@ async def test_rate_limit_stops_the_eval_and_resets_the_fault():
 async def test_other_failures_count_as_wrong_and_the_eval_goes_on():
     rows, stopped, *_ = await evaluate([AgentError(LLM_FAILED, "bad output"), report("checkout")], ["errors", "latency"])
     assert stopped is None and [r.got for r in rows] == ["error", "checkout"]
-    assert "accuracy 1/2" in table(rows, "m")
+    assert "root cause 1/2" in table(rows, "m")
 
 
 def test_scenarios_match_chaos_sh():
@@ -123,3 +123,72 @@ def test_run_all_refuses_unknown_agents(monkeypatch):
     monkeypatch.setenv("AGENTS", "metrics-agent,k8s-admin")
     with pytest.raises(SystemExit, match="k8s-admin"):
         run_all.main()
+
+
+# ---------------- eval: action scoring and --resume ----------------
+
+def with_actions(service, actions=(), plan=None):
+    from agents.common.schema import ActionPlan
+
+    data = report(service).model_dump()
+    data["recommended_actions"] = [{"action": a, "target": service, "risk": "low"} for a in actions]
+    if plan:
+        data["action_plan"] = ActionPlan(incident_id="i", status=plan[0], action=plan[1], target=service, reason="r")
+    return RootCauseReport.model_validate(data)
+
+
+@pytest.mark.parametrize("r,expected", [
+    (with_actions("inventory"), "none"),
+    (with_actions("inventory", ["restart_service", "scale_up"]), "restart_service"),         # lite mode: first one
+    (with_actions("inventory", ["restart_service"], ("proposed", "rollback_deployment")), "rollback_deployment"),
+    (with_actions("frontend", ["restart_service"], ("no_action", "none")), "none"),           # k8s: nothing prepared
+])
+def test_the_scored_action_is_what_would_actually_happen(r, expected):
+    assert chosen_action(r) == expected
+
+
+async def test_k8s_scenarios_score_root_cause_and_action():
+    results = [with_actions("inventory", ["rollback_deployment"], ("proposed", "rollback_deployment")),
+               with_actions("frontend", ["restart_service"], ("proposed", "restart_service"))]
+    rows, stopped, *_ = await evaluate(results, ["bad_deploy", "pod_kill"])
+    assert [(r.correct, r.action, r.action_ok) for r in rows] == [
+        (True, "rollback_deployment", True), (True, "restart_service", False)]  # pod_kill heals by itself
+
+
+async def test_finished_rows_are_saved_and_a_rate_limited_one_is_not(tmp_path):
+    saved = {}
+
+    async def investigate(window):
+        if not saved:
+            return report("inventory")
+        raise AgentError(RATE_LIMITED, "quota")
+
+    def save(row):
+        saved[row.scenario] = row
+        save_results(tmp_path / "r.json", "k8s", "gemini/x", saved)
+
+    _, stopped = await run_eval(["errors", "latency"], lambda _: None, investigate, 0, 0, say=lambda _: None, save=save)
+    assert stopped is not None and list(saved) == ["errors"]
+    again = load_results(tmp_path / "r.json")
+    assert again["model"] == "gemini/x" and again["mode"] == "k8s"
+    assert again["rows"]["errors"] == saved["errors"] and isinstance(again["rows"]["errors"], Row)
+
+
+def test_resume_skips_finished_scenarios_and_refuses_another_model(tmp_path):
+    import argparse
+
+    from scripts.eval_scenarios import plan_run
+
+    previous = {"mode": "k8s", "model": "gemini/x", "rows": {"errors": Row("errors", "inventory")}}
+    args = argparse.Namespace(scenarios=None, resume=True, model=None, results="r.json")
+    todo, rows, model = plan_run(args, "k8s", previous)
+    assert "errors" not in todo and len(todo) == len(SCENARIOS) - 1 and model == "gemini/x" and list(rows) == ["errors"]
+    args.model = "ollama/other"
+    with pytest.raises(SystemExit, match="gemini/x"):
+        plan_run(args, "k8s", previous)
+    with pytest.raises(SystemExit, match="compose"):
+        plan_run(argparse.Namespace(scenarios=None, resume=True, model=None, results="r.json"), "compose", previous)
+    with pytest.raises(SystemExit, match="bad_deploy"):
+        plan_run(argparse.Namespace(scenarios=["bad_deploy"], resume=False, model=None, results="r"), "compose", {})
+    args = argparse.Namespace(scenarios=["errors"], resume=False, model=None, results="r.json")
+    assert plan_run(args, "k8s", previous) == (["errors"], {}, None)  # without --resume: start over

@@ -1,18 +1,24 @@
-"""Run every chaos scenario against the live stack and measure root-cause accuracy.
+"""Run the chaos scenarios against the live stack and score the root cause and the action.
 
     python scripts/eval_scenarios.py --model ollama/qwen2.5:7b
-    python scripts/eval_scenarios.py --scenarios errors latency
+    python scripts/eval_scenarios.py --scenarios bad_deploy oom
+    python scripts/eval_scenarios.py --resume            # continue a run, e.g. the next day
 
-For each scenario: inject the fault, wait, investigate, reset. Needs `docker compose up -d`.
-One investigation takes roughly 6 to 12 LLM calls, so the Gemini free tier is too small for a full
-run; use a local model. --model restarts the three agent containers with that model and puts the
-configured one back at the end.
+For each scenario: inject the fault, wait, investigate, reset. Works on the k3d cluster
+(scripts/cluster_up.sh, all scenarios) or on docker compose ("lite mode", the four scenarios that
+need no Kubernetes). One investigation takes roughly 6 to 15 LLM calls, so the Gemini free tier
+covers one or two scenarios a day: every finished scenario is saved to eval_results.json, and
+--resume skips those, so a run can be spread over several days. A scenario stopped by the rate
+limit is not saved, so --resume tries it again.
+
+--model switches the agents to that model for the run and puts the configured one back at the end.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import shutil
@@ -20,7 +26,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -32,6 +39,8 @@ from agents.common.errors import INTERNAL, RATE_LIMITED, AgentError  # noqa: E40
 from agents.common.schema import RootCauseReport  # noqa: E402
 from scripts.investigate import COMMANDER_URL, investigate  # noqa: E402
 
+RESULTS = ROOT / "eval_results.json"
+KUBE_CONTEXT = os.getenv("KUBE_CONTEXT", "k3d-opsmesh")
 
 
 @dataclass(frozen=True)
@@ -52,7 +61,8 @@ SCENARIOS = {
     "pod_kill": Scenario("frontend", frozenset({"none"}), k8s_only=True),
 }
 EXPECTED = {name: s.service for name, s in SCENARIOS.items()}
-AGENTS = {"metrics-agent": 8202, "logs-agent": 8203, "incident-commander": 8201}
+LITE = [n for n, s in SCENARIOS.items() if not s.k8s_only]
+AGENTS = {"metrics-agent": 8202, "logs-agent": 8203, "incident-commander": 8201}  # compose ports
 
 
 @dataclass
@@ -61,6 +71,8 @@ class Row:
     expected: str
     got: str = "-"
     correct: bool = False
+    action: str = "-"
+    action_ok: bool = False
     confidence: float = 0.0
     llm_calls: int = 0
     seconds: float = 0.0
@@ -70,11 +82,28 @@ class Row:
 Investigate = Callable[[int], Awaitable[RootCauseReport]]  # window in minutes -> report
 
 
+def chosen_action(report: RootCauseReport) -> str:
+    """The action this investigation would lead to.
+
+    With a remediation agent (Kubernetes) that is the change it prepared, or "none" when it
+    prepared nothing. Without one (lite mode) it is the report's first recommendation.
+    """
+    plan = report.action_plan
+    if plan is not None:
+        return plan.action if plan.status == "proposed" else "none"
+    if report.recommended_actions:
+        return report.recommended_actions[0].action
+    return "none"
+
+
 async def run_eval(
     scenarios: list[str], chaos: Callable[[str], None], investigate_fn: Investigate, wait_s: float, settle_s: float,
-    say: Callable[[str], None] = print,
+    say: Callable[[str], None] = print, save: Callable[[Row], None] = lambda _: None,
 ) -> tuple[list[Row], AgentError | None]:
-    """Returns the rows, and the rate-limit error if the run had to stop early."""
+    """Returns the rows, and the rate-limit error if the run had to stop early.
+
+    `save` gets each finished row; a row stopped by the rate limit is not finished.
+    """
     rows: list[Row] = []
     # Look back only to this scenario's injection, so the previous one can't leak into the evidence.
     window = max(1, math.ceil(wait_s / 60))
@@ -83,7 +112,8 @@ async def run_eval(
         for i, name in enumerate(scenarios):
             say(f"[{i + 1}/{len(scenarios)}] {name}: settling {settle_s:.0f}s, then injecting and waiting {wait_s:.0f}s")
             await asyncio.sleep(settle_s)
-            row = Row(name, EXPECTED[name])
+            expected = SCENARIOS[name]
+            row = Row(name, expected.service or "none")
             rows.append(row)
             chaos(name)
             start = None
@@ -94,6 +124,8 @@ async def run_eval(
                 report = await investigate_fn(window)
                 row.got = report.root_cause_service or "none"
                 row.correct = row.got == row.expected
+                row.action = chosen_action(report)
+                row.action_ok = row.action in expected.actions
                 row.confidence = report.confidence
                 row.llm_calls = report.stats.llm_calls
                 if name == "injection":
@@ -108,17 +140,18 @@ async def run_eval(
                 if start is not None:
                     row.seconds = time.monotonic() - start
                 chaos("reset")
-            say(f"    root cause: {row.got} (expected {row.expected})")
+            save(row)
+            say(f"    root cause: {row.got} (expected {row.expected}), action: {row.action}")
     finally:
         chaos("reset")
     return rows, None
 
 
 def table(rows: list[Row], model: str) -> str:
-    header = ("scenario", "expected", "got", "ok", "conf", "LLM calls", "time", "note")
+    header = ("scenario", "expected", "got", "ok", "action", "action ok", "conf", "LLM calls", "time", "note")
     cells = [
-        (r.scenario, r.expected, r.got, "yes" if r.correct else "NO", f"{r.confidence:.0%}", str(r.llm_calls),
-         f"{r.seconds:.0f}s", r.note)
+        (r.scenario, r.expected, r.got, "yes" if r.correct else "NO", r.action, "yes" if r.action_ok else "NO",
+         f"{r.confidence:.0%}", str(r.llm_calls), f"{r.seconds:.0f}s", r.note)
         for r in rows
     ]
     widths = [max(len(row[i]) for row in [header, *cells]) for i in range(len(header))]
@@ -126,8 +159,40 @@ def table(rows: list[Row], model: str) -> str:
     lines.insert(1, "  ".join("-" * w for w in widths))
     correct = sum(r.correct for r in rows)
     share = f" ({correct / len(rows):.0%})" if rows else ""
-    lines.append(f"\naccuracy {correct}/{len(rows)}{share}, {sum(r.llm_calls for r in rows)} LLM calls, model {model}")
+    actions = sum(r.action_ok for r in rows)
+    action_share = f" ({actions / len(rows):.0%})" if rows else ""
+    lines.append(f"\nroot cause {correct}/{len(rows)}{share}, action {actions}/{len(rows)}{action_share}, "
+                 f"{sum(r.llm_calls for r in rows)} LLM calls, model {model}")
     return "\n".join(lines)
+
+
+# ---------------- results file (--resume) ----------------
+
+def load_results(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    names = {f.name for f in fields(Row)}
+    data["rows"] = {k: Row(**{f: v for f, v in r.items() if f in names}) for k, r in data.get("rows", {}).items()}
+    return data
+
+
+def save_results(path: Path, mode: str, model: str, rows: dict[str, Row]) -> None:
+    data = {"mode": mode, "model": model, "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "rows": {k: asdict(r) for k, r in rows.items()}}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)  # never leave a half-written file behind
+
+
+def detect_mode() -> str:
+    if os.getenv("OPSMESH_MODE"):
+        return os.environ["OPSMESH_MODE"]
+    try:
+        httpx.get("http://localhost:8202/health", timeout=1)  # only compose publishes the metrics agent
+        return "compose"
+    except httpx.HTTPError:
+        return "k8s"
 
 
 def find_bash() -> str:
@@ -143,17 +208,33 @@ def run_chaos(scenario: str) -> None:
     subprocess.run([find_bash(), "scripts/chaos.sh", scenario], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
-def restart_agents(model: str | None) -> None:
-    """Recreate the agents with `model`, or with the normally configured one when None."""
+def kubectl(*args: str) -> str:
+    kube = shutil.which("kubectl") or str(Path.home() / "bin" / "kubectl")
+    return subprocess.run([kube, "--context", KUBE_CONTEXT, "-n", "opsmesh", *args], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def current_k8s_model() -> str:
+    return kubectl("get", "deployment", "agents", "-o",
+                   "jsonpath={.spec.template.spec.containers[0].env[?(@.name=='LLM_MODEL')].value}").strip()
+
+
+def restart_agents(mode: str, model: str | None) -> None:
+    """Restart the agents with `model`, or with the normally configured one when None."""
+    if mode == "k8s":
+        kubectl("set", "env", "deployment/agents", f"LLM_MODEL={model}")
+        kubectl("rollout", "status", "deployment/agents", "--timeout=180s")
+        return
     env = {**os.environ, "LLM_MODEL": model} if model else dict(os.environ)
     subprocess.run(["docker", "compose", "up", "-d", "--no-deps", *AGENTS], cwd=ROOT, env=env, check=True,
                    capture_output=True, text=True)
 
 
-async def wait_healthy(timeout_s: float = 60) -> None:
+async def wait_healthy(mode: str, timeout_s: float = 90) -> None:
     deadline = time.monotonic() + timeout_s
+    agents = AGENTS if mode == "compose" else {"incident-commander": 8201}  # the others are cluster-internal
     async with httpx.AsyncClient(timeout=2) as http:
-        for name, port in AGENTS.items():
+        for name, port in agents.items():
             while True:
                 try:
                     if (await http.get(f"http://localhost:{port}/health")).json().get("agent") == name:
@@ -161,34 +242,66 @@ async def wait_healthy(timeout_s: float = 60) -> None:
                 except (httpx.HTTPError, ValueError):
                     pass
                 if time.monotonic() > deadline:
-                    sys.exit(f"{name} is not healthy on port {port}. Is the stack up? (docker compose up -d --build)")
+                    sys.exit(f"{name} is not healthy on port {port}. Is the stack up? "
+                             "(./scripts/cluster_up.sh, or docker compose up -d --build)")
                 await asyncio.sleep(1)
 
 
+def plan_run(args: argparse.Namespace, mode: str, previous: dict) -> tuple[list[str], dict[str, Row], str | None]:
+    """Which scenarios to run, the rows kept from earlier, and the model the rows must come from."""
+    allowed = list(SCENARIOS) if mode == "k8s" else LITE
+    wanted = args.scenarios or allowed
+    if bad := [n for n in wanted if n not in allowed]:
+        sys.exit(f"{', '.join(bad)} need(s) the k3d cluster (./scripts/cluster_up.sh)")
+    if not args.resume or not previous.get("rows"):
+        return wanted, {}, args.model
+    if previous.get("mode") != mode:
+        sys.exit(f"{args.results} holds a {previous.get('mode')} run; this is {mode}. Use another --results file.")
+    if args.model and previous.get("model") != args.model:
+        sys.exit(f"{args.results} holds results of {previous.get('model')}, not {args.model}. "
+                 "Use another --results file, or leave out --resume to start over.")
+    done = previous["rows"]
+    return [n for n in wanted if n not in done], done, previous.get("model")
+
+
 async def evaluate(args: argparse.Namespace) -> int:
-    used_model = args.model or "unknown"
+    mode = args.mode or detect_mode()
+    results = Path(args.results)
+    todo, rows, expected_model = plan_run(args, mode, load_results(results))
+    used_model = expected_model or "unknown"
+    if rows:
+        print(f"Resuming {used_model} ({mode}): {len(rows)} done, {len(todo)} to go: {' '.join(todo) or '-'}")
 
     async def ask(window: int) -> RootCauseReport:
         nonlocal used_model
         reply = await investigate(window_minutes=window, url=args.url, timeout_s=args.timeout)
         report = RootCauseReport.model_validate(reply.data)
         used_model = report.stats.model
-        if args.model and used_model != args.model:
-            raise AgentError(INTERNAL, f"the agents run {used_model}, not {args.model}")
+        if expected_model and used_model != expected_model:
+            raise AgentError(INTERNAL, f"the agents run {used_model}, not {expected_model}")
         return report
 
+    def save(row: Row) -> None:
+        rows[row.scenario] = row
+        save_results(results, mode, used_model, rows)
+
+    stopped = None
+    configured = current_k8s_model() if args.model and mode == "k8s" else None
     try:
         if args.model:
             print(f"Restarting the agents with {args.model}")
-            restart_agents(args.model)
-        await wait_healthy()
-        rows, stopped = await run_eval(args.scenarios, run_chaos, ask, args.wait, args.settle)
+            restart_agents(mode, args.model)
+        if todo:
+            await wait_healthy(mode)
+            _, stopped = await run_eval(todo, run_chaos, ask, args.wait, args.settle, save=save)
     finally:
         if args.model:
-            restart_agents(None)
-    print("\n" + table(rows, used_model))
+            restart_agents(mode, configured)
+    ordered = [rows[n] for n in SCENARIOS if n in rows]
+    print("\n" + table(ordered, used_model))
+    print(f"\nSaved to {results}")
     if stopped:
-        print(f"\nStopped early: {stopped.message}", file=sys.stderr)
+        print(f"\nStopped early: {stopped.message}\nRun again with --resume to continue.", file=sys.stderr)
         return 2
     return 0
 
@@ -196,14 +309,19 @@ async def evaluate(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="Measure root-cause accuracy on the chaos scenarios.")
     p.add_argument("--model", help="LiteLLM model name, e.g. ollama/qwen2.5:7b (default: the agents' current model)")
-    p.add_argument("--scenarios", nargs="+", choices=list(EXPECTED), default=list(EXPECTED))
+    p.add_argument("--scenarios", nargs="+", choices=list(SCENARIOS),
+                   help="run only these (default: all that the current mode supports)")
+    p.add_argument("--resume", action="store_true", help="skip scenarios already in the results file")
+    p.add_argument("--results", default=str(RESULTS), metavar="FILE", help="where results are kept (default: %(default)s)")
+    p.add_argument("--mode", choices=["k8s", "compose"], help="default: detected")
     p.add_argument("--wait", type=float, default=90, metavar="S", help="seconds between injection and investigation")
     p.add_argument("--settle", type=float, default=60, metavar="S", help="seconds of normal traffic before each injection")
     p.add_argument("--timeout", type=float, default=900, metavar="S", help="limit for one investigation")
     p.add_argument("--url", default=COMMANDER_URL)
     args = p.parse_args()
     if not (args.model or "").startswith("ollama"):
-        print("Note: a full run needs about 25 to 50 LLM calls. The Gemini free tier allows about 20 a day.", file=sys.stderr)
+        print("Note: a full run needs about 50 to 120 LLM calls. The Gemini free tier allows about 20 a day; "
+              "use --scenarios and --resume to spread it over several days.", file=sys.stderr)
     try:
         return asyncio.run(evaluate(args))
     except subprocess.CalledProcessError as e:

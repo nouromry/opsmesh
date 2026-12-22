@@ -11,9 +11,12 @@ export PATH="$HOME/bin:$PATH"
 CLUSTER=opsmesh
 K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.37.4-k3s1}   # keep in step with the kubectl version
 SHOP_IMAGE=opsmesh/shop:1.0.0
-IMAGES=("$SHOP_IMAGE" opsmesh/loadgen:1.0.0 opsmesh/mcp:0.3.0 opsmesh/agents:0.3.0
+IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.3.0 opsmesh/agents:0.3.0
         prom/prometheus:v3.1.0 grafana/loki:3.3.2 grafana/grafana:11.4.0
         registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0)
+
+# Every kubectl call names the context, so the user's current kubectl context is never changed.
+kubectl() { command kubectl --context "k3d-$CLUSTER" "$@"; }
 
 for tool in docker k3d kubectl; do
   command -v "$tool" >/dev/null || { echo "missing: $tool (see README, Phase 3)"; exit 1; }
@@ -34,13 +37,15 @@ if ! k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
   # One server node, no load balancer container, no ingress/metrics-server/storage add-ons.
   # Only the commander, Prometheus and Grafana are reachable, and only from this machine.
   k3d cluster create "$CLUSTER" --image "$K3S_IMAGE" --servers 1 --agents 0 --no-lb --wait \
+    --kubeconfig-update-default --kubeconfig-switch-context=false \
     --k3s-arg "--disable=traefik,servicelb,metrics-server,local-storage@server:0" \
-    -p "127.0.0.1:8201:30201@server:0" -p "127.0.0.1:9090:30090@server:0" -p "127.0.0.1:3000:30300@server:0"
+    -p "127.0.0.1:8201:30201@server:0:direct" -p "127.0.0.1:9090:30090@server:0:direct" \
+    -p "127.0.0.1:3000:30300@server:0:direct"
 fi
-kubectl config use-context "k3d-$CLUSTER" >/dev/null
 
 echo "building images"
 docker build -q -t "$SHOP_IMAGE" services/shop >/dev/null
+docker tag "$SHOP_IMAGE" opsmesh/shop:1.1.0   # same code; the "bad_deploy" scenario enables its bug by env
 docker build -q -t opsmesh/loadgen:1.0.0 loadgen >/dev/null
 docker build -q -t opsmesh/mcp:0.3.0 -f mcp_servers/Dockerfile . >/dev/null
 docker build -q -t opsmesh/agents:0.3.0 -f agents/Dockerfile . >/dev/null

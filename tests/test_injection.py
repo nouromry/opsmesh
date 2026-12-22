@@ -49,8 +49,8 @@ async def investigate(final_draft: dict, alert: str = "HighErrorRate") -> tuple[
     metrics_llm = FakeLLM([use_tools(("compare_services", {})), say({"summary": "errors", "findings": []})])
     commander_llm = FakeLLM([say({"tasks": []}), say(final_draft)])
     apps = {
-        URLS["metrics"]: metrics_agent.build(metrics_llm, build_metrics(FakeProm()), URLS["metrics"], Budget()),
-        URLS["logs"]: logs_agent.build(logs_llm, build_logs(InjectedLoki()), URLS["logs"], Budget()),
+        URLS["metrics"]: metrics_agent.build(metrics_llm, {"metrics-mcp": build_metrics(FakeProm())}, URLS["metrics"], Budget()),
+        URLS["logs"]: logs_agent.build(logs_llm, {"logs-mcp": build_logs(InjectedLoki())}, URLS["logs"], Budget()),
     }
     inner = httpx.AsyncClient(mounts={u: httpx.ASGITransport(app=a) for u, a in apps.items()})
     app = commander.build(commander_llm, list(apps), inner, URLS["cmd"])

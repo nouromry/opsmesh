@@ -11,15 +11,16 @@ import pytest
 from a2a.client import ClientCallInterceptor
 from a2a.server.routes import DefaultServerCallContextBuilder
 from a2a.types import AgentSkill
-from mcp import Client
 
 from agents.common.a2a import AgentOutput, AuthHook, build_app, build_card, call_agent, discover
 from agents.common.errors import AGENT_UNAVAILABLE, BAD_REQUEST, INTERNAL, LLM_FAILED, RATE_LIMITED, AgentError
 from agents.common.llm import FakeLLM, LiteLLMClient, MeteredLLM, ToolCall, ask_json, say, use_tools
+from agents.common.identity import McpAccess
 from agents.common.loop import MAX_RESULT_CHARS, Budget, run_tool_loop
 from agents.common.schema import KNOWN_SERVICES, FindingsDraft, ReportDraft, RootCauseReport
 from agents.common.security import find_injections, is_suspicious
 from agents.common.specialist import limit_to_window
+from agents.common.toolbox import with_tools
 from agents.common.trace import Trace
 from mcp_servers import common as mcp_common
 from mcp_servers.logs.server import build_server as build_logs
@@ -31,8 +32,12 @@ pytestmark = pytest.mark.anyio
 
 async def run(llm, server=None, budget=Budget(), policy=None):
     trace = Trace("inc-1", "test-agent")
-    async with Client(server or build_metrics(FakeProm())) as mcp:
-        return await run_tool_loop(llm, mcp, "sys", "question", trace, budget, policy), trace.records
+    endpoint = (McpAccess("test-mcp", "UNUSED", None), server or build_metrics(FakeProm()))
+
+    async def loop(box):
+        return await run_tool_loop(llm, box, "sys", "question", trace, budget, policy)
+
+    return await with_tools([endpoint], "test-agent", loop), trace.records
 
 
 # ---------------- tool loop ----------------

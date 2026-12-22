@@ -47,7 +47,7 @@ def metrics_llm() -> FakeLLM:
 
 
 def metrics_app(llm=None, **kw):
-    return metrics_agent.build(llm or metrics_llm(), build_metrics(FakeProm()), METRICS_URL, Budget(**kw))
+    return metrics_agent.build(llm or metrics_llm(), {"metrics-mcp": build_metrics(FakeProm())}, METRICS_URL, Budget(**kw))
 
 
 REQUEST = {"incident_id": "inc-1", "question": "what is wrong?", "window_minutes": 5}
@@ -86,7 +86,7 @@ async def test_specialist_still_concludes_when_budget_runs_out():
     (FakeLLM([]), None, {"question": "no incident id"}, BAD_REQUEST),
 ])
 async def test_specialist_failures_are_typed(llm, mcp, request_, code):
-    app = metrics_agent.build(llm, mcp or build_metrics(FakeProm()), METRICS_URL, Budget())
+    app = metrics_agent.build(llm, {"metrics-mcp": mcp or build_metrics(FakeProm())}, METRICS_URL, Budget())
     async with network(**{METRICS_URL: app}) as http:
         with pytest.raises(AgentError) as e:
             await call_agent(http, await discover(http, METRICS_URL), request_, 10)
@@ -112,7 +112,7 @@ def logs_llm() -> FakeLLM:
 
 
 def logs_app(llm=None):
-    return logs_agent.build(llm or logs_llm(), build_logs(FakeLoki()), LOGS_URL, Budget())
+    return logs_agent.build(llm or logs_llm(), {"logs-mcp": build_logs(FakeLoki())}, LOGS_URL, Budget())
 
 
 async def test_logs_agent_reports_findings_and_flags_injection():
@@ -201,7 +201,7 @@ async def test_no_specialist_at_all_is_an_error_without_llm_calls():
 
 
 async def test_rate_limit_in_a_specialist_stops_the_investigation():
-    limited = logs_agent.build(FakeLLM([AgentError(RATE_LIMITED, "quota reached")]), build_logs(FakeLoki()), LOGS_URL, Budget())
+    limited = logs_agent.build(FakeLLM([AgentError(RATE_LIMITED, "quota reached")]), {"logs-mcp": build_logs(FakeLoki())}, LOGS_URL, Budget())
     llm = FakeLLM([say(PLAN)])
     with pytest.raises(AgentError) as e:
         await investigate(llm, logs=limited)

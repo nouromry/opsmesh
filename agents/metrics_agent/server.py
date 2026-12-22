@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from a2a.types import AgentSkill
@@ -11,11 +10,13 @@ from starlette.applications import Starlette
 from agents.common.a2a import build_app, build_card, serve
 from agents.common.llm import LLM, LiteLLMClient
 from agents.common.loop import Budget
-from agents.common.specialist import Specialist
+from agents.common.identity import AgentIdentity
+from agents.common.specialist import Specialist, resolve
 from agents.common.trace import configure_logging
+from agents.identities import METRICS
 
-NAME = "metrics-agent"
-PORT = 8202
+NAME = METRICS.name
+PORT = METRICS.port
 
 INSTRUCTIONS = """\
 You are the metrics specialist of an incident response team. You investigate the ShopLite shop \
@@ -32,32 +33,41 @@ How to work:
 the slow service is the origin.
 4. Check leaked_bytes too. A value that is high or growing means a memory leak in that service, \
 even when error rates look normal.
-5. A null error_rate means no failed requests, and a null leaked_bytes means no leak. Both are healthy."""
+5. A null error_rate means no failed requests, and a null leaked_bytes means no leak. Both are healthy.
+
+If Kubernetes tools are available (list_pods, get_events, describe_deployment, get_deploy_history):
+- Call list_pods and get_deploy_history early. A rollout shortly before the problem began points to \
+that release; report its version, revision and how many minutes ago it rolled out.
+- OOMKilled as last termination reason means the container ran out of memory.
+- CrashLoopBackOff means a container fails right at start-up, often after a config change.
+- A pod that was deleted and replaced, with healthy metrics now, has healed by itself: say so."""
 
 
-def build(llm: LLM | None = None, mcp_target: Any = None, url: str | None = None, budget: Budget | None = None) -> Starlette:
+def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | None = None,
+          budget: Budget | None = None, identity: AgentIdentity = METRICS) -> Starlette:
+    """`mcp` maps endpoint names to in-process servers (tests); otherwise URLs come from the identity."""
     agent = Specialist(
-        NAME,
+        identity.name,
         llm or LiteLLMClient(),
-        mcp_target or os.getenv("METRICS_MCP_URL", "http://localhost:8101/mcp"),
+        resolve(identity.mcp, mcp),
         INSTRUCTIONS,
         budget,
     )
     card = build_card(
-        NAME,
-        "Finds which service is unhealthy from Prometheus metrics and alerts. Read-only.",
-        url or os.getenv("PUBLIC_URL", f"http://localhost:{PORT}"),
+        identity.name,
+        "Finds which service is unhealthy from Prometheus metrics, alerts and Kubernetes state. Read-only.",
+        url or identity.public_url(),
         [
             AgentSkill(
                 id="investigate-metrics",
                 name="Investigate metrics",
                 description="Error rates, latency, traffic, memory and active alerts for each service.",
-                tags=["metrics", "alerts", "latency", "errors", "memory"],
+                tags=["metrics", "alerts", "latency", "errors", "memory", "kubernetes", "rollouts"],
                 examples=["Which service has the highest error rate, and where does it start?"],
             )
         ],
     )
-    return build_app(card, agent.handle)
+    return build_app(card, agent.handle, auth=identity.auth)
 
 
 def main() -> None:

@@ -7,15 +7,16 @@ import re
 import time
 from typing import Any
 
-from mcp import Client
 from pydantic import ValidationError
 
 from agents.common.a2a import AgentOutput
-from agents.common.errors import TOOLS_UNAVAILABLE, AgentError
+from agents.common.errors import AgentError
+from agents.common.identity import McpAccess
 from agents.common.llm import LLM, MeteredLLM, ask_json, parse_json, schema_prompt
 from agents.common.loop import Budget, LoopResult, run_tool_loop
 from agents.common.schema import AgentStats, Finding, FindingsDraft, SpecialistReport, SpecialistRequest
 from agents.common.security import UNTRUSTED_RULES
+from agents.common.toolbox import ToolBox, with_tools
 from agents.common.trace import Trace
 
 _UNIT_S = {"s": 1, "m": 60, "h": 3600}
@@ -49,11 +50,24 @@ def tool_name(text: str, known: set[str]) -> str | None:
     return next((t for t in sorted(known, key=len, reverse=True) if t in text), None)
 
 
+def resolve(access: tuple[McpAccess, ...], overrides: dict[str, Any] | None = None) -> list[tuple[McpAccess, Any]]:
+    """Pair each allowed endpoint with its URL, or with an in-process server given in `overrides` (tests).
+    Endpoints without a URL (k8s in docker-compose lite mode) are left out."""
+    overrides = overrides or {}
+    out = []
+    for a in access:
+        target = overrides.get(a.server) or a.url()
+        if target is not None:
+            out.append((a, target))
+    return out
+
+
 class Specialist:
-    def __init__(self, name: str, llm: LLM, mcp_target: Any, instructions: str, budget: Budget | None = None):
+    def __init__(self, name: str, llm: LLM, endpoints: list[tuple[McpAccess, Any]], instructions: str,
+                 budget: Budget | None = None):
         self.name = name
         self.llm = llm
-        self.mcp_target = mcp_target  # URL, or an MCPServer instance in tests
+        self.endpoints = endpoints
         self.instructions = instructions
         self.budget = budget or Budget.from_env()
 
@@ -90,7 +104,7 @@ class Specialist:
             summary=draft.summary,
             suspected_service=draft.suspected_service,
             findings=findings,
-            open_questions=draft.open_questions,
+            open_questions=draft.open_questions + [f"{s} was not reachable, so its tools were not used." for s in loop.unavailable],
             suspected_injections=loop.injections,
             trace=trace.records,
             stats=AgentStats(
@@ -105,18 +119,12 @@ class Specialist:
         )
 
     async def _gather(self, llm: LLM, system: str, user: str, trace: Trace, window: int) -> LoopResult:
-        failure: AgentError | None = None
-        try:
-            async with Client(self.mcp_target) as mcp:
-                try:
-                    return await run_tool_loop(llm, mcp, system, user, trace, self.budget, limit_to_window(window))
-                except AgentError as e:
-                    failure = e  # re-raised below: leaving the client would wrap it in an ExceptionGroup
-        except Exception as e:
-            if failure is None:
-                raise AgentError(TOOLS_UNAVAILABLE, f"{self.name} could not use its MCP server ({type(e).__name__}).") from e
-        assert failure is not None
-        raise failure
+        async def loop(box: ToolBox) -> LoopResult:
+            result = await run_tool_loop(llm, box, system, user, trace, self.budget, limit_to_window(window))
+            result.unavailable = box.unavailable
+            return result
+
+        return await with_tools(self.endpoints, self.name, loop)
 
     async def _conclude(self, llm: LLM, loop: LoopResult, req: SpecialistRequest) -> FindingsDraft:
         """Use the loop's answer if it is valid; otherwise ask once more with just the evidence."""

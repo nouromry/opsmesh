@@ -14,10 +14,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp import Client
-
 from agents.common.llm import LLM
 from agents.common.security import find_injections
+from agents.common.toolbox import ToolBox
 from agents.common.trace import Trace
 
 MAX_RESULT_CHARS = 12_000  # one huge result must not flood the model's context
@@ -47,6 +46,7 @@ class LoopResult:
     tool_calls: int = 0
     results: list[dict[str, Any]] = field(default_factory=list)  # everything the tools returned
     injections: list[str] = field(default_factory=list)
+    unavailable: list[str] = field(default_factory=list)  # MCP endpoints that were down
 
 
 def to_llm_tool(tool: Any) -> dict[str, Any]:
@@ -70,9 +70,9 @@ def envelope(tool: str, args: dict[str, Any], ok: bool, result: Any) -> dict[str
 
 
 async def run_tool_loop(
-    llm: LLM, mcp: Client, system: str, user: str, trace: Trace, budget: Budget, arg_policy: ArgPolicy | None = None
+    llm: LLM, box: ToolBox, system: str, user: str, trace: Trace, budget: Budget, arg_policy: ArgPolicy | None = None
 ) -> LoopResult:
-    tools = {t.name: t for t in (await mcp.list_tools()).tools}
+    tools = box.tools  # only what this agent's identity allows; code-only tools are never offered
     llm_tools = [to_llm_tool(t) for t in tools.values()]
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     out = LoopResult(answer="", stopped_by="answer")
@@ -99,7 +99,7 @@ async def run_tool_loop(
                 out.stopped_by = "max_seconds"
                 return out
             out.tool_calls += 1
-            result = await _call(mcp, tools, call.name, call.arguments, trace, deadline, arg_policy)
+            result = await _call(box, call.name, call.arguments, trace, deadline, arg_policy)
             out.results.append(result)
             for text in find_injections(result["result"]):
                 if text not in out.injections:
@@ -116,7 +116,7 @@ async def run_tool_loop(
 
 
 async def _call(
-    mcp: Client, tools: dict[str, Any], name: str, raw_args: str, trace: Trace, deadline: float,
+    box: ToolBox, name: str, raw_args: str, trace: Trace, deadline: float,
     arg_policy: ArgPolicy | None,
 ) -> dict[str, Any]:
     """Run one tool call. Failures are returned to the model, never raised, and always traced."""
@@ -129,13 +129,13 @@ async def _call(
         if not isinstance(parsed, dict):
             raise ValueError("arguments must be a JSON object")
         args = parsed
-        if name not in tools:
-            error, result = "unknown_tool", f"no such tool; available: {', '.join(tools)}"
+        if name not in box.tools:
+            error, result = "unknown_tool", f"no such tool; available: {', '.join(box.tools)}"
         else:
             if arg_policy:
-                args = arg_policy(tools[name].input_schema or {}, args)
+                args = arg_policy(box.tools[name].input_schema or {}, args)
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-                res = await mcp.call_tool(name, args)
+                res = await box.call(name, args)
             if res.is_error:
                 error = "tool_error"
                 result = " ".join(getattr(c, "text", "") for c in res.content)

@@ -1,0 +1,67 @@
+"""Opens every MCP endpoint an agent may use and exposes one merged, filtered tool list."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
+
+from mcp import Client
+
+from agents.common.errors import TOOLS_UNAVAILABLE, AgentError
+from agents.common.identity import McpAccess
+
+T = TypeVar("T")
+
+
+@dataclass
+class ToolBox:
+    tools: dict[str, Any] = field(default_factory=dict)  # name -> MCP Tool, offered to the LLM
+    _clients: dict[str, Client] = field(default_factory=dict)  # every allowed tool (LLM and code)
+    code_only: set[str] = field(default_factory=set)
+    unavailable: list[str] = field(default_factory=list)  # endpoints that could not be opened
+
+    async def call(self, name: str, args: dict[str, Any]) -> Any:
+        if name not in self._clients:
+            raise KeyError(name)
+        return await self._clients[name].call_tool(name, args)
+
+
+async def with_tools(endpoints: list[tuple[McpAccess, Any]], agent: str, fn: Callable[[ToolBox], Awaitable[T]]) -> T:
+    """Run `fn` with every reachable endpoint open. `endpoints` pairs an access rule with a URL or an
+    in-process server. An endpoint that is down is skipped and reported in `unavailable`."""
+    failure: AgentError | None = None
+    result: Any = None
+    try:
+        async with AsyncExitStack() as stack:
+            box = ToolBox()
+            for access, target in endpoints:
+                try:
+                    client = await stack.enter_async_context(Client(target))
+                    listed = (await client.list_tools()).tools
+                except Exception:
+                    box.unavailable.append(access.server)
+                    continue
+                for tool in listed:
+                    if tool.name in box._clients:
+                        raise RuntimeError(f"tool {tool.name} is offered by two MCP servers")
+                    if access.tools is None or tool.name in access.tools:
+                        box.tools[tool.name] = tool
+                        box._clients[tool.name] = client
+                    elif tool.name in access.code_tools:
+                        box.code_only.add(tool.name)
+                        box._clients[tool.name] = client
+            if not box._clients:
+                failure = AgentError(TOOLS_UNAVAILABLE, f"{agent} could not reach any of its MCP servers.")
+            else:
+                try:
+                    result = await fn(box)
+                except AgentError as e:
+                    failure = e  # raised below: leaving the clients would wrap it in an ExceptionGroup
+    except Exception as e:
+        if failure is None:
+            raise AgentError(TOOLS_UNAVAILABLE, f"{agent} lost its MCP connection ({type(e).__name__}).") from e
+    if failure is not None:
+        raise failure
+    return result

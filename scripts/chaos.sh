@@ -80,7 +80,7 @@ case "${1:-}" in
         | while read -r pod restarts; do
             if [ "${restarts:-0}" -gt 0 ]; then kubectl "${NS[@]}" delete pod "$pod" --timeout=60s >/dev/null; fi  # waits until gone
           done
-      kubectl "${NS[@]}" wait pod -l 'app in (frontend,checkout,inventory)' --for=condition=Ready --timeout=120s >/dev/null
+      for s in frontend checkout inventory; do kubectl "${NS[@]}" rollout status "deploy/$s" --timeout=120s >/dev/null; done
       for s in frontend checkout inventory; do set_chaos "$s" '{}' >/dev/null; done
       echo "reset done"
     fi ;;

@@ -90,6 +90,27 @@ def test_write_port_is_fenced_by_a_network_policy():
     assert rules == {8103: {"opsmesh.io/agent": "true"}, 8104: {"opsmesh.io/k8s-write": "true"}}
 
 
+def test_agents_pod_reaches_both_k8s_mcp_ports_but_not_the_kubernetes_api():
+    (agents,) = [o for _, o in objects() if o["kind"] == "Deployment" and o["metadata"]["name"] == "agents"]
+    pod = agents["spec"]["template"]
+    assert {"opsmesh.io/agent": "true", "opsmesh.io/k8s-write": "true"}.items() <= pod["metadata"]["labels"].items()
+    assert pod["spec"]["automountServiceAccountToken"] is False
+    env = {e["name"]: e.get("value") for e in pod["spec"]["containers"][0]["env"]}
+    assert env["K8S_MCP_READ_URL"].endswith(":8103/mcp") and env["K8S_MCP_URL"].endswith(":8104/mcp")
+    assert "remediation-agent:8204" in env["AGENT_URLS"]
+
+
+def test_every_agent_has_its_own_service_and_public_url():
+    from agents.identities import ALL
+
+    services = {o["metadata"]["name"]: o["spec"]["ports"][0]["port"] for p, o in objects()
+                if o["kind"] == "Service" and p == "opsmesh/agents.yaml"}
+    assert services == {name: identity.port for name, identity in ALL.items()}
+    (agents,) = [o for _, o in objects() if o["kind"] == "Deployment" and o["metadata"]["name"] == "agents"]
+    env = {e["name"] for e in agents["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert {f"{n.upper().replace('-', '_')}_PUBLIC_URL" for n in ALL} <= env
+
+
 @pytest.mark.parametrize("alert", [
     "HighErrorRate", "HighLatencyP95", "MemoryLeakSuspected", "ServiceDown",
     "PodCrashLooping", "PodOOMKilled", "DeploymentReplicasUnavailable",

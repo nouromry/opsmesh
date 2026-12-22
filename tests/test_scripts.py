@@ -68,3 +68,58 @@ def test_scenarios_match_chaos_sh():
         target = scenario.service
         assert f"set_chaos {target}" in body or f"deployment {target}" in body or f"app={target}" in body, name
         assert ("k8s_only" in body) == scenario.k8s_only, name
+
+
+# ---------------- investigate.py --apply (TEMPORARY until Phase 4) and run_all ----------------
+
+def proposed_plan():
+    from agents.common.schema import ActionPlan
+
+    return ActionPlan(incident_id="inc-1", status="proposed", action="rollback_deployment", target="inventory",
+                      tool="rollback_deployment", args={"to_revision": 2}, confirm_token="tok",
+                      diff=[{"field": "version", "before": "v1.1.0", "after": "v1.0.0"}], risk="medium",
+                      rollback_plan="rollback_deployment to_revision=3", reason="bad release")
+
+
+@pytest.mark.parametrize("answer", ["", "n", "no", "yes please"])
+def test_apply_needs_an_explicit_y(monkeypatch, capsys, answer):
+    import scripts.investigate as inv
+
+    monkeypatch.setattr("builtins.input", lambda _: answer)
+    monkeypatch.setattr(inv, "apply", lambda *a, **k: pytest.fail("applied without a 'y'"))
+    assert inv.review_and_apply({"action_plan": proposed_plan().model_dump(mode="json")}, "http://x") == 0
+    out = capsys.readouterr().out
+    assert "v1.1.0 -> v1.0.0" in out and "Not applied." in out
+
+
+def test_apply_sends_the_plan_unchanged_on_y(monkeypatch, capsys):
+    import scripts.investigate as inv
+    from agents.common.schema import ApplyResult
+
+    sent = []
+
+    async def fake_apply(plan, url):
+        sent.append(plan)
+        return ApplyResult(applied=True, action=plan.action, target=plan.target, tool=plan.tool,
+                           diff=plan.diff, message="applied")
+
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    monkeypatch.setattr(inv, "apply", fake_apply)
+    assert inv.review_and_apply({"action_plan": proposed_plan().model_dump(mode="json")}, "http://x") == 0
+    assert sent == [proposed_plan()]
+
+
+def test_apply_with_nothing_proposed_asks_nothing(monkeypatch, capsys):
+    import scripts.investigate as inv
+
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("asked"))
+    assert inv.review_and_apply({"action_plan": None}, "http://x") == 0
+    assert "Nothing to apply" in capsys.readouterr().out
+
+
+def test_run_all_refuses_unknown_agents(monkeypatch):
+    import agents.run_all as run_all
+
+    monkeypatch.setenv("AGENTS", "metrics-agent,k8s-admin")
+    with pytest.raises(SystemExit, match="k8s-admin"):
+        run_all.main()

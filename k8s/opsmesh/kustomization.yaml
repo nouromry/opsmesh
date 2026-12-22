@@ -4,3 +4,4 @@ namespace: opsmesh
 resources:
   - mcp-servers.yaml
   - k8s-mcp.yaml
+  - agents.yaml

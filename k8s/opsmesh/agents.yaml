@@ -1,0 +1,93 @@
+# The four agents in one pod and one process (agents/run_all.py) to save ~800 MB of memory. Each
+# keeps its own A2A server, port, Agent Card and identity, and gets its own Service below. To split
+# them, run one Deployment per agent with AGENTS=<name>, and keep opsmesh.io/k8s-write only on
+# the remediation agent's pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agents
+  labels: {app: agents}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: agents}
+  template:
+    metadata:
+      labels:
+        app: agents
+        opsmesh.io/agent: "true"        # may reach k8s-mcp's read port
+        opsmesh.io/k8s-write: "true"    # may reach k8s-mcp's write port (remediation-agent)
+    spec:
+      automountServiceAccountToken: false   # agents never talk to the Kubernetes API directly
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
+      containers:
+        - name: agents
+          image: opsmesh/agents:0.3.0
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, agents.run_all]
+          envFrom:
+            - secretRef: {name: llm-env, optional: true}   # API keys and budgets from .env (cluster_up.sh)
+          env:
+            - {name: AGENTS, value: "incident-commander,metrics-agent,logs-agent,remediation-agent"}
+            - {name: LLM_MODEL, value: "gemini/gemini-3.8-flash"}
+            - {name: OLLAMA_API_BASE, value: "http://host.k3d.internal:11434"}
+            - {name: LITELLM_LOCAL_MODEL_COST_MAP, value: "True"}
+            - {name: HOME, value: /tmp}
+            - {name: METRICS_MCP_URL, value: "http://metrics-mcp:8101/mcp"}
+            - {name: LOGS_MCP_URL, value: "http://logs-mcp:8102/mcp"}
+            - {name: K8S_MCP_READ_URL, value: "http://k8s-mcp:8103/mcp"}
+            - {name: K8S_MCP_URL, value: "http://k8s-mcp:8104/mcp"}
+            - {name: AGENT_URLS, value: "http://metrics-agent:8202,http://logs-agent:8203,http://remediation-agent:8204"}
+            - {name: INCIDENT_COMMANDER_PUBLIC_URL, value: "http://localhost:8201"}   # reached from the host
+            - {name: METRICS_AGENT_PUBLIC_URL, value: "http://metrics-agent:8202"}
+            - {name: LOGS_AGENT_PUBLIC_URL, value: "http://logs-agent:8203"}
+            - {name: REMEDIATION_AGENT_PUBLIC_URL, value: "http://remediation-agent:8204"}
+          ports:
+            - {name: commander, containerPort: 8201}
+            - {name: metrics, containerPort: 8202}
+            - {name: logs, containerPort: 8203}
+            - {name: remediation, containerPort: 8204}
+          readinessProbe:
+            httpGet: {path: /health, port: commander}
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+            limits: {memory: 448Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-commander
+spec:
+  type: NodePort
+  selector: {app: agents}
+  ports: [{name: a2a, port: 8201, targetPort: commander, nodePort: 30201}]   # localhost:8201
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: metrics-agent
+spec:
+  selector: {app: agents}
+  ports: [{name: a2a, port: 8202, targetPort: metrics}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logs-agent
+spec:
+  selector: {app: agents}
+  ports: [{name: a2a, port: 8203, targetPort: logs}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: remediation-agent
+spec:
+  selector: {app: agents}
+  ports: [{name: a2a, port: 8204, targetPort: remediation}]

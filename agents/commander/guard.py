@@ -9,6 +9,8 @@ from __future__ import annotations
 from pydantic import ValidationError
 
 from agents.common.schema import (
+    EXECUTABLE,
+    ActionPlan,
     Evidence,
     InvestigationStats,
     RecommendedAction,
@@ -67,6 +69,24 @@ def build_report(
         open_questions=list(dict.fromkeys(notes + questions)),
         stats=stats,
     )
+
+
+def check_plan(plan: ActionPlan, report: RootCauseReport) -> tuple[ActionPlan, str | None]:
+    """The remediation agent checks its own plan; the commander checks it again against the report."""
+    if plan.incident_id != report.incident_id:
+        return _no_plan(report, "the plan was for another incident"), "An action plan for another incident was ignored."
+    if plan.status == "no_action":
+        return plan.model_copy(update={"confirm_token": None, "diff": [], "tool": None}), None
+    recommended = {(a.action, a.target) for a in report.recommended_actions}
+    if (plan.action, plan.target) not in recommended or plan.tool != EXECUTABLE.get(plan.action):
+        return _no_plan(report, "it did not match the report"), "An action plan that did not match the report was dropped."
+    if plan.tool == "scale_deployment" and not (1 <= int(plan.args.get("replicas", 0)) <= 5):
+        return _no_plan(report, "its replica count was out of range"), "An action plan with an invalid replica count was dropped."
+    return plan, None
+
+
+def _no_plan(report: RootCauseReport, why: str) -> ActionPlan:
+    return ActionPlan(incident_id=report.incident_id, status="no_action", reason=f"No change proposed: {why}.")
 
 
 def _checked_evidence(draft: ReportDraft, reports: list[SpecialistReport]) -> list[Evidence]:

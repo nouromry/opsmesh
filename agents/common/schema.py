@@ -154,6 +154,76 @@ class ReportDraft(BaseModel):
     open_questions: list[str] = Field(default_factory=list)
 
 
+# ---------- remediation ----------
+
+# Actions an agent can carry out (as a dry-run first), and the k8s-mcp tool behind each.
+# The other ActionTypes need a code or config change by a human, so they are never executed.
+EXECUTABLE: dict[str, str] = {
+    "restart_service": "restart_deployment",
+    "rollback_deployment": "rollback_deployment",
+    "scale_up": "scale_deployment",
+    "raise_memory_limit": "patch_resources",
+}
+MIN_RISK: dict[str, str] = {"restart_service": "medium", "rollback_deployment": "medium", "scale_up": "low",
+                            "raise_memory_limit": "medium"}
+Risk = Literal["low", "medium", "high"]
+
+
+class ActionChoice(BaseModel):
+    """What the remediation agent's LLM writes. Code checks every field."""
+
+    action: str = Field("none", description="one of the candidate actions, or none")
+    target: Service = None
+    to_revision: int | None = Field(None, description="rollback_deployment only; omit for the previous revision")
+    replicas: int | None = Field(None, description="scale_up only; omit for one more than now")
+    memory_limit_mi: int | None = Field(None, description="raise_memory_limit only; omit to double the limit")
+    reason: str = Field("", description="one sentence")
+
+
+class ActionPlan(BaseModel):
+    """A dry-run change waiting for a human. Applying it needs confirm_token; nothing ran yet."""
+
+    incident_id: str
+    status: Literal["proposed", "no_action"]
+    action: ActionType | Literal["none"] = "none"
+    target: str | None = None
+    namespace: Literal["shop"] = "shop"
+    tool: str | None = None
+    args: dict[str, Any] = Field(default_factory=dict)
+    diff: list[dict[str, Any]] = Field(default_factory=list)
+    risk: Risk | None = None
+    confirm_token: str | None = None
+    expires_at: str | None = None
+    rollback_plan: str | None = None
+    reason: str = ""
+    stats: AgentStats | None = None
+    trace: list[TraceRecord] = Field(default_factory=list)
+
+
+class PlanRequest(BaseModel):
+    mode: Literal["plan"] = "plan"
+    report: RootCauseReport
+
+
+class ApplyRequest(BaseModel):
+    mode: Literal["apply"] = "apply"
+    plan: ActionPlan
+
+
+class ApplyResult(BaseModel):
+    applied: bool
+    action: str
+    target: str
+    tool: str
+    diff: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+    def to_markdown(self) -> str:
+        lines = [f"# {'Applied' if self.applied else 'Not applied'}: {self.action} on {self.target}", "", _md(self.message)]
+        lines += [f"- {_md(str(d.get('field')))}: {_md(str(d.get('before')))} -> {_md(str(d.get('after')))}" for d in self.diff]
+        return "\n".join(lines) + "\n"
+
+
 class InvestigationStats(BaseModel):
     model: str
     llm_calls: int
@@ -175,6 +245,10 @@ class RootCauseReport(BaseModel):
     recommended_actions: list[RecommendedAction]
     open_questions: list[str]
     stats: InvestigationStats
+    action_plan: ActionPlan | None = None  # Kubernetes mode only
+
+    def _plan_markdown(self) -> list[str]:
+        return _plan_lines(self.action_plan)
 
     def to_markdown(self) -> str:
         t = _md
@@ -197,6 +271,7 @@ class RootCauseReport(BaseModel):
             "## Recommended actions (proposals only, nothing was executed)",
             *([f"- {a.action} on {a.target} (risk: {a.risk})" for a in self.recommended_actions] or ["- none"]),
             "",
+            *self._plan_markdown(),
             "## Open questions",
             *([f"- {t(q)}" for q in self.open_questions] or ["- none"]),
             "",
@@ -205,6 +280,25 @@ class RootCauseReport(BaseModel):
             f"{self.stats.duration_s:.0f}s, model {t(self.stats.model)}",
         ]
         return "\n".join(lines) + "\n"
+
+
+def _plan_lines(plan: ActionPlan | None) -> list[str]:
+    if plan is None:
+        return []
+    if plan.status == "no_action":
+        return ["## Proposed change", f"None. {_md(plan.reason)}", ""]
+    return [
+        "## Proposed change (dry-run only, NOT applied)",
+        f"**{plan.action}** on {plan.namespace}/{plan.target} with `{plan.tool}` {_md(str(plan.args or ''))}  ",
+        f"**Risk:** {plan.risk}  ",
+        f"**Why:** {_md(plan.reason)}",
+        "",
+        *[f"- {_md(str(d.get('field')))}: {_md(str(d.get('before')))} -> {_md(str(d.get('after')))}" for d in plan.diff],
+        "",
+        f"**To undo:** {_md(plan.rollback_plan or 'n/a')}  ",
+        f"**Expires:** {plan.expires_at}. Review and apply with `python scripts/investigate.py --apply`.",
+        "",
+    ]
 
 
 def _md(text: str) -> str:

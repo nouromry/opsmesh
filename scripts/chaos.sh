@@ -72,6 +72,8 @@ case "${1:-}" in
       for s in frontend checkout inventory; do set_chaos "$s" '{}'; done
     else
       kubectl apply -k k8s/shop >/dev/null          # undoes rollouts, config and resource changes
+      # apply only removes what it set itself, so env added by `kubectl patch` above must go explicitly
+      kubectl "${NS[@]}" set env deployment/inventory BAD_RELEASE- >/dev/null
       kubectl "${NS[@]}" delete configmap shop-config-v2 --ignore-not-found >/dev/null
       for s in frontend checkout inventory; do kubectl "${NS[@]}" rollout status "deploy/$s" --timeout=120s >/dev/null; done
       # A container that was OOMKilled keeps that as its last state, and the next investigation would

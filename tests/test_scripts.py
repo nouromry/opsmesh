@@ -70,6 +70,26 @@ def test_scenarios_match_chaos_sh():
         assert ("k8s_only" in body) == scenario.k8s_only, name
 
 
+
+def test_reset_removes_env_that_scenarios_patch_in():
+    """`kubectl apply` keeps fields it did not set, so reset alone left BAD_RELEASE=true on inventory
+    after bad_deploy, and every later scenario ran with half of inventory's requests failing."""
+    import re
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).parents[1]
+    script = (root / "scripts" / "chaos.sh").read_text(encoding="utf-8")
+    manifest = yaml.safe_load_all((root / "k8s" / "shop" / "shoplite.yaml").read_text(encoding="utf-8"))
+    declared = {e["name"] for d in manifest if d and d["kind"] == "Deployment"
+                for c in d["spec"]["template"]["spec"]["containers"] for e in c.get("env", [])}
+    reset = script[script.index("\n  reset)"):]
+    patched = set(re.findall(r'"name": "([A-Z_]+)"', script[: script.index("\n  reset)")]))
+    assert patched - declared == {"BAD_RELEASE"}
+    for name in patched - declared:
+        assert f"{name}-" in reset, name
+
 # ---------------- investigate.py --apply (TEMPORARY until Phase 4) and run_all ----------------
 
 def proposed_plan():

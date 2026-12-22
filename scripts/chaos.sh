@@ -74,6 +74,13 @@ case "${1:-}" in
       kubectl apply -k k8s/shop >/dev/null          # undoes rollouts, config and resource changes
       kubectl "${NS[@]}" delete configmap shop-config-v2 --ignore-not-found >/dev/null
       for s in frontend checkout inventory; do kubectl "${NS[@]}" rollout status "deploy/$s" --timeout=120s >/dev/null; done
+      # A container that was OOMKilled keeps that as its last state, and the next investigation would
+      # see it. Replace pods that restarted; their Deployment recreates them, with no new rollout.
+      kubectl "${NS[@]}" get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].restartCount}{"\n"}{end}' \
+        | while read -r pod restarts; do
+            if [ "${restarts:-0}" -gt 0 ]; then kubectl "${NS[@]}" delete pod "$pod" --timeout=60s >/dev/null; fi  # waits until gone
+          done
+      kubectl "${NS[@]}" wait pod -l 'app in (frontend,checkout,inventory)' --for=condition=Ready --timeout=120s >/dev/null
       for s in frontend checkout inventory; do set_chaos "$s" '{}' >/dev/null; done
       echo "reset done"
     fi ;;

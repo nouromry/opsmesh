@@ -53,7 +53,13 @@ for img in "${IMAGES[@]}"; do
   docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null
 done
 echo "importing images into the cluster (no registry needed)"
-k3d image import -c "$CLUSTER" "${IMAGES[@]}" >/dev/null
+# One at a time: a single large tarball of all images can fail while k3d still exits 0.
+for img in "${IMAGES[@]}"; do
+  ref="$img"; [[ "$ref" == */*/* ]] || ref="docker.io/$ref"
+  k3d image import -c "$CLUSTER" "$img" >/dev/null 2>&1 || true
+  docker exec "k3d-$CLUSTER-server-0" crictl inspecti "$ref" >/dev/null 2>&1 \
+    || { echo "could not import $img into the cluster"; exit 1; }
+done
 
 kubectl apply -f k8s/namespaces.yaml >/dev/null
 # Secrets are created here, never stored in the repo.

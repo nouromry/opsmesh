@@ -81,7 +81,26 @@ def test_only_k8s_mcp_may_patch_and_only_deployments():
     writers = [(p, r) for p, o in objects() if o["kind"] == "Role" for r in o["rules"]
                if set(r["verbs"]) - {"get", "list", "watch"}]
     assert [(p, r["resources"], r["verbs"]) for p, r in writers] == [
-        ("opsmesh/k8s-mcp.yaml", ["deployments"], ["get", "list", "watch", "patch"])]
+        ("shop-access.yaml", ["deployments"], ["get", "list", "watch", "patch"])]
+
+
+def test_no_kustomization_moves_an_object_to_another_namespace():
+    """A kustomization's `namespace:` overrides every object's own namespace, so a Role meant for
+    "shop" inside k8s/opsmesh would silently land in "opsmesh" (it once did)."""
+    for k in K8S.rglob("kustomization.yaml"):
+        target = (yaml.safe_load(k.read_text(encoding="utf-8")) or {}).get("namespace")
+        if not target:
+            continue
+        for f in k.parent.rglob("*.yaml"):
+            for doc in yaml.safe_load_all(f.read_text(encoding="utf-8")):
+                ns = (doc or {}).get("metadata", {}).get("namespace")
+                assert ns in (None, target), f"{f.relative_to(K8S)}: {doc['kind']} {doc['metadata']['name']} in {ns}"
+
+
+def test_every_role_grants_access_in_shop_only():
+    roles = [(p, o) for p, o in objects() if o["kind"] in ("Role", "RoleBinding")]
+    assert len(roles) == 6 and {p for p, _ in roles} == {"shop-access.yaml"}
+    assert {o["metadata"]["namespace"] for _, o in roles} == {"shop"}
 
 
 def test_write_port_is_fenced_by_a_network_policy():

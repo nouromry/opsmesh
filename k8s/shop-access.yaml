@@ -1,0 +1,76 @@
+# Access to namespace "shop" for components that run elsewhere. Kept out of the per-namespace
+# kustomizations on purpose: their `namespace:` field would move these Roles into their own
+# namespace (which once gave k8s-mcp patch rights in "opsmesh" and none in "shop").
+# tests/test_manifests.py and scripts/check_rbac.sh guard against that.
+# Pod discovery in "shop" only; no cluster-wide rights.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-discovery
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-discovery
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: prometheus-discovery}
+subjects:
+  - {kind: ServiceAccount, name: prometheus, namespace: observability}
+---
+# Watches "shop" only, so it needs no ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kube-state-metrics
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kube-state-metrics
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: kube-state-metrics}
+subjects:
+  - {kind: ServiceAccount, name: kube-state-metrics, namespace: observability}
+---
+# Defence in depth behind the code's own limits: namespace "shop" only, the verbs the tools need,
+# and no delete or create verb. scripts/check_rbac.sh proves it on a live cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8s-mcp
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, patch]   # restart, rollback, scale and limits are all patches
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8s-mcp
+  namespace: shop
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: k8s-mcp}
+subjects:
+  - {kind: ServiceAccount, name: k8s-mcp, namespace: opsmesh}

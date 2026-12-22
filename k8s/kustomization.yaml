@@ -6,3 +6,4 @@ resources:
   - shop
   - observability
   - opsmesh
+  - shop-access.yaml   # Roles in "shop" for prometheus, kube-state-metrics and k8s-mcp

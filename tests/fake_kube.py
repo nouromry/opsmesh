@@ -140,6 +140,9 @@ class FakeKube:
             match["spec"]["template"]["metadata"]["labels"]["pod-template-hash"] = f"h{revision}"
             self.replicasets.append(match)
         match["metadata"]["annotations"].update({REVISION: str(revision), CAUSE: d["metadata"]["annotations"][CAUSE]})
+        # like the Deployment controller; a reused ReplicaSet keeps its old creationTimestamp
+        self.add_event(f"Deployment/{name}", "ScalingReplicaSet",
+                       f"Scaled up replica set {match['metadata']['name']} from 0 to 1", minutes_ago, "Normal")
         d["metadata"]["annotations"][REVISION] = str(revision)
 
     # ----- KubeAPI -----

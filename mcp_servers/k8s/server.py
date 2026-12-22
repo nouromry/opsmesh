@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import os
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -122,7 +123,33 @@ def pod_view(p: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def revisions(replicasets: list[dict[str, Any]], deployment: str) -> list[dict[str, Any]]:
+_SCALED_UP_FROM_0 = re.compile(r"Scaled up replica set (\S+) from 0 to \d+")
+
+
+def rollout_times(events: list[dict[str, Any]]) -> dict[str, str]:
+    """ReplicaSet name -> last time it was scaled up from 0, i.e. rolled out.
+
+    Rolling back (or forward) to a template that ran before reuses its old ReplicaSet, whose
+    creationTimestamp then dates the rollout to its first time. Events (kept about an hour)
+    give the real time.
+    """
+    out: dict[str, str] = {}
+    for e in events:
+        m = _SCALED_UP_FROM_0.search(str(e.get("message", ""))) if e.get("reason") == "ScalingReplicaSet" else None
+        when = e.get("lastTimestamp") or e.get("eventTime")
+        if m and _ts(when) and _later(when, out.get(m.group(1))):
+            out[m.group(1)] = when
+    return out
+
+
+def _later(a: str | None, b: str | None) -> bool:
+    """True if time a is known and after time b (or b is unknown)."""
+    ta, tb = _ts(a), _ts(b)
+    return ta is not None and (tb is None or ta > tb)
+
+
+def revisions(replicasets: list[dict[str, Any]], deployment: str,
+              rolled_out: dict[str, str] | None = None) -> list[dict[str, Any]]:
     out = []
     for rs in replicasets:
         owners = rs["metadata"].get("ownerReferences") or []
@@ -130,10 +157,13 @@ def revisions(replicasets: list[dict[str, Any]], deployment: str) -> list[dict[s
             continue
         ann = rs["metadata"].get("annotations") or {}
         view = template_view(rs["spec"]["template"])
+        created = rs["metadata"].get("creationTimestamp")
+        last = (rolled_out or {}).get(rs["metadata"].get("name", ""))
         out.append({
             "deployment": deployment,
             "revision": int(ann.get(REVISION, 0)),
-            "created_at": rs["metadata"].get("creationTimestamp"),
+            "created_at": created,
+            "rolled_out_at": last if _later(last, created) else created,
             "image": view["image"],
             "version": view["version"],
             "configmaps": view["configmaps"],
@@ -224,22 +254,24 @@ def build_server(kube: KubeAPI, signer: ConfirmSigner | None, read_only: bool = 
         """All kept revisions of one deployment, newest first, with image, version and change-cause."""
         d = await deployment(namespace, name)
         current = int((d["metadata"].get("annotations") or {}).get(REVISION, 0))
-        revs = _public(revisions(await kube.list_replicasets(namespace), name))
+        revs = _public(revisions(await kube.list_replicasets(namespace), name,
+                                 rollout_times(await kube.list_events(check_namespace(namespace)))))
         return {"deployment": name, "current_revision": current,
                 "revisions": [r | {"current": r["revision"] == current} for r in revs]}
 
     @mcp.tool(annotations=READ_ONLY, structured_output=True)
     async def get_deploy_history(namespace: Namespace = "shop", minutes: int = 120, limit: int = 20) -> dict:
-        """Recent rollouts across all shop deployments, newest first. Use it to connect a problem to a
-        release: "errors started 2 minutes after inventory v1.1.0 rolled out"."""
+        """Recent rollouts across all shop deployments, newest first, including rollbacks. Use it to
+        connect a problem to a release: "errors started 2 minutes after inventory v1.1.0 rolled out"."""
         ns = check_namespace(namespace)
         now = clock()
         minutes, limit = max(1, min(minutes, 24 * 60)), max(1, min(limit, 50))
         replicasets = await kube.list_replicasets(ns)
+        times = rollout_times(await kube.list_events(ns))
         rollouts = []
         for name in ("frontend", "checkout", "inventory"):
-            for r in _public(revisions(replicasets, name)):
-                ago = _minutes_ago(r["created_at"], now)
+            for r in _public(revisions(replicasets, name, times)):
+                ago = _minutes_ago(r["rolled_out_at"], now)
                 if ago is not None and ago <= minutes:
                     rollouts.append(r | {"minutes_ago": ago})
         rollouts.sort(key=lambda r: r["minutes_ago"])

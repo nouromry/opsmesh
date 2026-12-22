@@ -7,7 +7,7 @@ from mcp import Client
 
 from mcp_servers.k8s.confirm import ConfirmSigner
 from mcp_servers.k8s.server import build_server
-from tests.fake_kube import NOW, FakeKube, bad_deploy
+from tests.fake_kube import NOW, FakeKube, bad_deploy, iso, template
 
 pytestmark = pytest.mark.anyio
 
@@ -115,6 +115,26 @@ async def test_deploy_history_links_problems_to_releases():
     (rollout,) = recent["rollouts"]
     assert rollout["deployment"] == "inventory" and rollout["minutes_ago"] == 2.0
     assert rollout["image"] == "opsmesh/shop:1.1.0" and "v1.1.0" in rollout["change_cause"]
+
+
+async def test_a_rollout_to_a_reused_replicaset_is_dated_by_its_events():
+    """bad_deploy a second time (or any rollback) reuses an old ReplicaSet; its creationTimestamp is
+    from the first time. The live stand-in eval missed a 2-minute-old release because of that."""
+    kube = FakeKube.shop()
+    bad_deploy(kube, minutes_ago=90)
+    kube.rollout("inventory", template("inventory"), "rollback", minutes_ago=60)  # reuses revision 1's set
+    bad_deploy(kube, minutes_ago=2)                                               # reuses the v1.1.0 set
+    async with Client(server(kube, read_only=True)) as c:
+        recent = ok(await c.call_tool("get_deploy_history", {"minutes": 10}))
+        history = ok(await c.call_tool("get_rollout_history", {"name": "inventory"}))
+    (rollout,) = recent["rollouts"]
+    assert rollout["version"] == "v1.1.0" and rollout["minutes_ago"] == 2.0
+    assert rollout["created_at"] == iso(90) and rollout["rolled_out_at"] == iso(2)
+    assert [r["revision"] for r in history["revisions"]] == [4, 3]  # v1.1.0 and v1.0.0, each reused once
+    assert len([rs for rs in kube.replicasets if rs["metadata"]["name"].startswith("inventory")]) == 2
+    kube.events = []  # events expire after about an hour: fall back to the creation time
+    async with Client(server(kube, read_only=True)) as c:
+        assert ok(await c.call_tool("get_deploy_history", {"minutes": 10}))["rollouts"] == []
 
 
 async def test_pod_logs_untrusted_tail_and_previous():

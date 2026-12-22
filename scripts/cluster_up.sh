@@ -11,9 +11,9 @@ export PATH="$HOME/bin:$PATH"
 CLUSTER=opsmesh
 K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.37.4-k3s1}   # keep in step with the kubectl version
 SHOP_IMAGE=opsmesh/shop:1.0.0
-IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.3.0 opsmesh/agents:0.3.0
-        prom/prometheus:v3.1.0 grafana/loki:3.3.2 grafana/grafana:11.4.0
-        registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0)
+# Built here and imported into the node. Public images (Prometheus, Loki, Grafana,
+# kube-state-metrics; pinned in k8s/) are pulled by the node itself.
+IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.3.0 opsmesh/agents:0.3.0)
 
 # Every kubectl call names the context, so the user's current kubectl context is never changed.
 kubectl() { command kubectl --context "k3d-$CLUSTER" "$@"; }
@@ -49,13 +49,10 @@ docker tag "$SHOP_IMAGE" opsmesh/shop:1.1.0   # same code; the "bad_deploy" scen
 docker build -q -t opsmesh/loadgen:1.0.0 loadgen >/dev/null
 docker build -q -t opsmesh/mcp:0.3.0 -f mcp_servers/Dockerfile . >/dev/null
 docker build -q -t opsmesh/agents:0.3.0 -f agents/Dockerfile . >/dev/null
-for img in "${IMAGES[@]}"; do
-  docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null
-done
 echo "importing images into the cluster (no registry needed)"
-# One at a time: a single large tarball of all images can fail while k3d still exits 0.
+# One at a time, and checked: k3d can report success for an image that did not arrive.
 for img in "${IMAGES[@]}"; do
-  ref="$img"; [[ "$ref" == */*/* ]] || ref="docker.io/$ref"
+  ref="docker.io/$img"
   k3d image import -c "$CLUSTER" "$img" >/dev/null 2>&1 || true
   docker exec "k3d-$CLUSTER-server-0" crictl inspecti "$ref" >/dev/null 2>&1 \
     || { echo "could not import $img into the cluster"; exit 1; }

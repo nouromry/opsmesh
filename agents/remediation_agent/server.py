@@ -166,7 +166,7 @@ class Remediation:
             undo = f"rollback_deployment(name={target}, to_revision={now['revision']}) to go back to the current release"
         elif action == "scale_up":
             current = int(now.get("replicas") or 1)
-            replicas = int(choice.replicas or current + 1)
+            replicas = current + 1 if choice.replicas is None else int(choice.replicas)  # 0 is a value, not "unset"
             if not current < replicas <= MAX_REPLICAS:  # scale_up may only add pods, never remove them
                 return nothing(f"scale_up must raise replicas above {current} (at most {MAX_REPLICAS}); got {replicas}.")
             args["replicas"] = replicas
@@ -175,7 +175,7 @@ class Remediation:
             current = _mi(now.get("memory_limit"))
             if current is None:
                 return nothing("The current memory limit is unknown, so it cannot be raised safely.")
-            limit = int(choice.memory_limit_mi or min(current * 2, MAX_MEMORY_MI))
+            limit = min(current * 2, MAX_MEMORY_MI) if choice.memory_limit_mi is None else int(choice.memory_limit_mi)
             if not current < limit <= MAX_MEMORY_MI:
                 return nothing(f"raise_memory_limit must raise the limit above {current}Mi (at most {MAX_MEMORY_MI}Mi).")
             args["memory_limit_mi"] = limit

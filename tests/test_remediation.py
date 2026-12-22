@@ -152,6 +152,24 @@ async def test_apply_runs_the_reviewed_plan_once():
     assert e.value.code == APPLY_REFUSED and "already used" in e.value.message and len(writes(kube)) == 1
 
 
+async def test_apply_a_scale_plan_after_the_a2a_round_trip():
+    """Numbers come back from A2A as floats (2.0); the token must still match the reviewed change."""
+    kube = FakeKube.shop()
+    app = app_for(kube, FakeLLM([choose("scale_up", "checkout")]))
+    rep = report("checkout", ("scale_up", "checkout", "low"))
+    plan = await send(app, {"mode": "plan", "report": rep.model_dump(mode="json")})
+    assert plan["args"] == {"replicas": 2}
+    assert ApplyResult.model_validate(await send(app, {"mode": "apply", "plan": plan})).applied
+    assert kube.deployments["checkout"]["spec"]["replicas"] == 2
+
+
+@pytest.mark.parametrize("given,expected", [(0, "no_action"), (1, "no_action"), (6, "no_action"), (3, "proposed")])
+async def test_scale_up_takes_explicit_values_literally(given, expected):
+    llm = FakeLLM([choose("scale_up", "checkout", replicas=given)])
+    plan = await plan_for(FakeKube.shop(), llm, report("checkout", ("scale_up", "checkout", "low")))
+    assert plan.status == expected
+
+
 @pytest.mark.parametrize("change,code", [
     ({"args": {"to_revision": 2}}, APPLY_REFUSED),  # token was for the default revision
     ({"target": "checkout"}, APPLY_REFUSED),

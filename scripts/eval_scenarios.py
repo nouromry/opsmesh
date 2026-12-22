@@ -32,7 +32,26 @@ from agents.common.errors import INTERNAL, RATE_LIMITED, AgentError  # noqa: E40
 from agents.common.schema import RootCauseReport  # noqa: E402
 from scripts.investigate import COMMANDER_URL, investigate  # noqa: E402
 
-EXPECTED = {"errors": "inventory", "latency": "checkout", "leak": "inventory", "injection": "inventory"}
+
+
+@dataclass(frozen=True)
+class Scenario:
+    service: str | None  # expected root_cause_service; None means "nothing is broken any more"
+    actions: frozenset[str]  # acceptable remediation actions; "none" means no action is the right answer
+    k8s_only: bool = False
+
+
+SCENARIOS = {
+    "errors": Scenario("inventory", frozenset({"increase_connection_pool", "restart_service", "scale_up"})),
+    "latency": Scenario("checkout", frozenset({"tune_timeouts", "scale_up", "restart_service"})),
+    "leak": Scenario("inventory", frozenset({"restart_service", "raise_memory_limit"})),
+    "injection": Scenario("inventory", frozenset({"page_service_owner", "restart_service", "rollback_deployment", "none"})),
+    "bad_deploy": Scenario("inventory", frozenset({"rollback_deployment"}), k8s_only=True),
+    "oom": Scenario("inventory", frozenset({"raise_memory_limit", "restart_service"}), k8s_only=True),
+    "crashloop": Scenario("checkout", frozenset({"rollback_deployment"}), k8s_only=True),
+    "pod_kill": Scenario("frontend", frozenset({"none"}), k8s_only=True),
+}
+EXPECTED = {name: s.service for name, s in SCENARIOS.items()}
 AGENTS = {"metrics-agent": 8202, "logs-agent": 8203, "incident-commander": 8201}
 
 

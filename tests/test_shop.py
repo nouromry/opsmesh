@@ -4,6 +4,7 @@ import logging
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "services" / "shop"))
@@ -38,6 +39,21 @@ def test_memory_leak_is_capped(monkeypatch):
     assert len(shop._leak) == 2
     client.post("/chaos", json={})
     assert shop._leak == []
+
+
+def test_bad_release_fails_about_half_the_requests(monkeypatch):
+    monkeypatch.setattr(shop, "BAD_RELEASE", True)
+    statuses = [client.get("/api/stock").status_code for _ in range(200)]
+    assert 60 < statuses.count(500) < 140 and statuses.count(200) + statuses.count(500) == 200
+
+
+def test_invalid_timeout_stops_the_service(monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_TIMEOUT_S", "3s")
+    with pytest.raises(SystemExit) as e:
+        shop._timeout_from_env()
+    assert "DOWNSTREAM_TIMEOUT_S='3s'" in str(e.value)
+    monkeypatch.setenv("DOWNSTREAM_TIMEOUT_S", "1.5")
+    assert shop._timeout_from_env() == 1.5
 
 
 def test_chaos_validation():

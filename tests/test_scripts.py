@@ -6,7 +6,7 @@ import pytest
 
 from agents.common.errors import LLM_FAILED, RATE_LIMITED, AgentError
 from agents.common.schema import RootCauseReport
-from scripts.eval_scenarios import EXPECTED, run_eval, table
+from scripts.eval_scenarios import SCENARIOS, run_eval, table
 
 pytestmark = pytest.mark.anyio
 
@@ -19,7 +19,10 @@ def report(service, questions=()):
     )
 
 
-async def evaluate(results, scenarios=tuple(EXPECTED)):
+LITE = tuple(n for n, sc in SCENARIOS.items() if not sc.k8s_only)
+
+
+async def evaluate(results, scenarios=LITE):
     chaos, windows, results = [], [], list(results)
 
     async def investigate(window):
@@ -59,6 +62,9 @@ def test_scenarios_match_chaos_sh():
     from pathlib import Path
 
     script = (Path(__file__).parents[1] / "scripts" / "chaos.sh").read_text(encoding="utf-8")
-    for scenario, service in EXPECTED.items():
-        line = next(l for l in script.splitlines() if l.strip().startswith(f"{scenario})"))
-        assert f"set_chaos {service}" in line
+    for name, scenario in SCENARIOS.items():
+        start = script.index(f"\n  {name})")
+        body = script[start : script.index(";;", start)]
+        target = scenario.service
+        assert f"set_chaos {target}" in body or f"deployment {target}" in body or f"app={target}" in body, name
+        assert ("k8s_only" in body) == scenario.k8s_only, name

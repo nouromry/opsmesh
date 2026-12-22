@@ -21,6 +21,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -214,15 +215,32 @@ def kubectl(*args: str) -> str:
                           capture_output=True, text=True).stdout
 
 
-def current_k8s_model() -> str:
-    return kubectl("get", "deployment", "agents", "-o",
-                   "jsonpath={.spec.template.spec.containers[0].env[?(@.name=='LLM_MODEL')].value}").strip()
+K8S_MODEL_ENV = ("LLM_MODEL", "OLLAMA_API_BASE")
 
 
-def restart_agents(mode: str, model: str | None) -> None:
-    """Restart the agents with `model`, or with the normally configured one when None."""
+def k8s_model_env() -> dict[str, str]:
+    """The agents Deployment's current model settings, to put back after the run."""
+    return {name: kubectl("get", "deployment", "agents", "-o",
+                          f"jsonpath={{.spec.template.spec.containers[0].env[?(@.name=='{name}')].value}}").strip()
+            for name in K8S_MODEL_ENV}
+
+
+def k8s_model_overrides(model: str, environ: dict[str, str]) -> dict[str, str]:
+    """LLM_MODEL, plus OLLAMA_API_BASE when set in this shell (as docker compose does). The pod
+    reaches this machine as host.docker.internal, not localhost."""
+    out = {"LLM_MODEL": model}
+    if base := environ.get("OLLAMA_API_BASE"):
+        out["OLLAMA_API_BASE"] = re.sub(r"//(localhost|127\.0\.0\.1)\b", "//host.docker.internal", base)
+    return out
+
+
+def restart_agents(mode: str, model: str | None, k8s_env: dict[str, str] | None = None) -> None:
+    """Restart the agents with `model`, or with the normally configured one when None.
+
+    On Kubernetes `k8s_env` gives the exact settings to apply (used to restore them)."""
     if mode == "k8s":
-        kubectl("set", "env", "deployment/agents", f"LLM_MODEL={model}")
+        settings = k8s_env if k8s_env is not None else k8s_model_overrides(model or "", dict(os.environ))
+        kubectl("set", "env", "deployment/agents", *(f"{k}={v}" for k, v in settings.items() if v))
         kubectl("rollout", "status", "deployment/agents", "--timeout=180s")
         return
     env = {**os.environ, "LLM_MODEL": model} if model else dict(os.environ)
@@ -286,7 +304,7 @@ async def evaluate(args: argparse.Namespace) -> int:
         save_results(results, mode, used_model, rows)
 
     stopped = None
-    configured = current_k8s_model() if args.model and mode == "k8s" else None
+    configured = k8s_model_env() if args.model and mode == "k8s" else None
     try:
         if args.model:
             print(f"Restarting the agents with {args.model}")
@@ -296,7 +314,7 @@ async def evaluate(args: argparse.Namespace) -> int:
             _, stopped = await run_eval(todo, run_chaos, ask, args.wait, args.settle, save=save)
     finally:
         if args.model:
-            restart_agents(mode, configured)
+            restart_agents(mode, None, configured)
     ordered = [rows[n] for n in SCENARIOS if n in rows]
     print("\n" + table(ordered, used_model))
     print(f"\nSaved to {results}")

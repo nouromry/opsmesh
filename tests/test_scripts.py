@@ -212,3 +212,13 @@ def test_resume_skips_finished_scenarios_and_refuses_another_model(tmp_path):
         plan_run(argparse.Namespace(scenarios=["bad_deploy"], resume=False, model=None, results="r"), "compose", {})
     args = argparse.Namespace(scenarios=["errors"], resume=False, model=None, results="r.json")
     assert plan_run(args, "k8s", previous) == (["errors"], {}, None)  # without --resume: start over
+
+
+def test_model_switch_on_k8s_passes_the_ollama_endpoint_like_compose():
+    from scripts.eval_scenarios import k8s_model_overrides
+
+    assert k8s_model_overrides("gemini/x", {}) == {"LLM_MODEL": "gemini/x"}
+    assert k8s_model_overrides("ollama/m", {"OLLAMA_API_BASE": "http://localhost:11999"}) == {
+        "LLM_MODEL": "ollama/m", "OLLAMA_API_BASE": "http://host.docker.internal:11999"}
+    assert k8s_model_overrides("ollama/m", {"OLLAMA_API_BASE": "http://gpu-box:11434"})["OLLAMA_API_BASE"] == (
+        "http://gpu-box:11434")

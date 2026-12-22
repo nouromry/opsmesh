@@ -185,7 +185,7 @@ python scripts/eval_scenarios.py --model ollama/qwen2.5:7b        # all scenario
 python scripts/eval_scenarios.py --scenarios bad_deploy --resume  # Gemini free tier: a few per day
 ```
 
-For each scenario this injects the fault, waits, investigates and resets. It scores the root cause (`root_cause_service`) and the action: on Kubernetes, the change the remediation agent prepared (or "none"); in lite mode, the first recommendation. Each finished scenario is saved to `eval_results.json`, and `--resume` skips those, so a run on the Gemini free tier can be spread over several days. A scenario stopped by the rate limit is not saved and is tried again. `--model` switches the agents to that model and restores the configured one afterwards. On Windows it needs Git Bash.
+For each scenario this injects the fault, waits, investigates and resets. It scores the root cause (`root_cause_service`) and the action: on Kubernetes, the change the remediation agent prepared (or "none"); in lite mode, the first recommendation. Each finished scenario is saved to `eval_results.json`, and `--resume` skips those, so a run on the Gemini free tier can be spread over several days. A scenario stopped by the rate limit is not saved and is tried again. `--model` switches the agents to that model and restores the configured one afterwards. `OLLAMA_API_BASE` in your shell picks the Ollama endpoint, on docker compose and on Kubernetes alike. On Windows it needs Git Bash.
 
 ### Results
 

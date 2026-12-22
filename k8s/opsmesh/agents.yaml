@@ -30,7 +30,8 @@ spec:
           env:
             - {name: AGENTS, value: "incident-commander,metrics-agent,logs-agent,remediation-agent"}
             - {name: LLM_MODEL, value: "gemini/gemini-3.8-flash"}
-            - {name: OLLAMA_API_BASE, value: "http://host.k3d.internal:11434"}
+            # Ollama on the host. Docker Desktop's name; k3d's own host.k3d.internal is dropped when the node restarts.
+            - {name: OLLAMA_API_BASE, value: "http://host.docker.internal:11434"}
             - {name: LITELLM_LOCAL_MODEL_COST_MAP, value: "True"}
             - {name: HOME, value: /tmp}
             - {name: METRICS_MCP_URL, value: "http://metrics-mcp:8101/mcp"}

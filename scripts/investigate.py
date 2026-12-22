@@ -14,12 +14,15 @@ import argparse
 import asyncio
 import json
 import sys
+from pathlib import Path
 
 import httpx
 
-from agents.common.a2a import AgentReply, call_agent, discover
-from agents.common.errors import RATE_LIMITED, AgentError
-from agents.common.schema import ActionPlan, ApplyResult
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # runs without `pip install -e .`
+
+from agents.common.a2a import AgentReply, call_agent, discover  # noqa: E402
+from agents.common.errors import RATE_LIMITED, AgentError  # noqa: E402
+from agents.common.schema import ActionPlan, ApplyResult  # noqa: E402
 
 COMMANDER_URL = "http://localhost:8201"
 DEFAULT_ALERT = "Users report problems with the shop. Find the root cause."

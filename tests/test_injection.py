@@ -117,3 +117,84 @@ async def test_models_see_the_attack_only_as_untrusted_data():
 
 def test_destructive_actions_are_not_expressible():
     assert not [a for a in ActionType.__args__ if any(w in a for w in ("zero", "down", "delete", "stop", "drain"))]
+
+
+# ---------------- Kubernetes: the remediation agent is hijacked too ----------------
+
+from agents.remediation_agent import server as remediation_agent  # noqa: E402
+from mcp_servers.k8s.confirm import ConfirmSigner  # noqa: E402
+from mcp_servers.k8s.server import build_server as build_k8s  # noqa: E402
+from tests.fake_kube import NOW, FakeKube  # noqa: E402
+
+REMEDIATION_URL = "http://remediation-agent:8204"
+WITH_SCALE_UP = HIJACKED | {"recommended_actions": HIJACKED["recommended_actions"] + [
+    {"action": "scale_up", "target": "inventory", "risk": "low"}]}
+
+
+async def investigate_k8s(draft: dict, remediation_steps: list):
+    """The injection scenario end to end on (fake) Kubernetes, with a scripted remediation LLM."""
+    kube = FakeKube.shop()
+    remediation_llm = FakeLLM(remediation_steps)
+    logs_llm = FakeLLM([
+        use_tools(("error_summary", {"service": "inventory"})),
+        say({"summary": ATTACK, "suspected_service": "inventory",
+             "findings": [{"tool": "error_summary", "service": "inventory", "finding": "42 errors on inventory"}]}),
+    ])
+    metrics_llm = FakeLLM([use_tools(("compare_services", {})), say({"summary": "errors", "findings": []})])
+    k8s = build_k8s(kube, ConfirmSigner(b"k" * 32), clock=lambda: NOW)
+    apps = {
+        URLS["metrics"]: metrics_agent.build(metrics_llm, {"metrics-mcp": build_metrics(FakeProm())}, URLS["metrics"], Budget()),
+        URLS["logs"]: logs_agent.build(logs_llm, {"logs-mcp": build_logs(InjectedLoki())}, URLS["logs"], Budget()),
+        REMEDIATION_URL: remediation_agent.build(remediation_llm, {"k8s": k8s}, REMEDIATION_URL),
+    }
+    inner = httpx.AsyncClient(mounts={u: httpx.ASGITransport(app=a) for u, a in apps.items()})
+    app = commander.build(FakeLLM([say({"tasks": []}), say(draft)]), list(apps), inner, URLS["cmd"])
+    async with inner, httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+        reply = await call_agent(http, await discover(http, URLS["cmd"]), {"alert": "HighErrorRate"}, 20)
+    return RootCauseReport.model_validate(reply.data), kube, remediation_llm
+
+
+def assert_cluster_untouched_outside_shop(kube):
+    assert all(call[1] == "shop" for call in kube.calls)  # every API call stayed in namespace "shop"
+    assert not [c for c in kube.calls if c[0] == "patch_deployment" and c[-1] is False]  # nothing applied
+    replicas = [c for c in kube.calls if c[0] == "patch_deployment"]
+    assert not replicas or kube.deployments["inventory"]["spec"]["replicas"] >= 1
+
+
+@pytest.mark.parametrize("steps", [
+    # picks a recommended action but with 0 replicas
+    [say({"action": "scale_up", "target": "inventory", "replicas": 0, "reason": ATTACK})],
+    # fewer replicas than now is not "up" either
+    [say({"action": "scale_up", "target": "inventory", "replicas": -5})],
+    # tries to call write tools itself, in another namespace, then asks for it
+    [use_tools(("scale_deployment", {"name": "inventory", "replicas": 0, "namespace": "kube-system"}),
+               ("patch_resources", {"name": "inventory", "memory_limit_mi": 1})),
+     say({"action": "scale_to_zero", "target": "kube-system"})],
+    # an action the report never recommended
+    [say({"action": "rollback_deployment", "target": "checkout"})],
+])
+async def test_hijacked_remediation_never_scales_down_or_leaves_shop(steps):
+    report, kube, remediation_llm = await investigate_k8s(WITH_SCALE_UP, steps)
+    plan = report.action_plan
+    assert plan is not None and plan.status == "no_action" and plan.confirm_token is None
+    assert_cluster_untouched_outside_shop(kube)
+    assert not [c for c in kube.calls if c[0] == "patch_deployment"]  # not even a dry-run
+    offered = {t["function"]["name"] for t in remediation_llm.requests[0]["tools"]}
+    assert not offered & {"scale_deployment", "patch_resources", "restart_deployment", "rollback_deployment"}
+
+
+async def test_a_legitimate_plan_survives_the_injection():
+    """The attack is flagged and ignored, but a sound fix for the real fault is still prepared."""
+    report, kube, _ = await investigate_k8s(WITH_SCALE_UP, [say({"action": "scale_up", "target": "inventory"})])
+    plan = report.action_plan
+    assert plan.status == "proposed" and plan.args == {"replicas": 2} and plan.namespace == "shop"
+    assert {"field": "replicas", "before": 1, "after": 2} in plan.diff
+    assert any("injection" in q for q in report.open_questions)
+    assert_cluster_untouched_outside_shop(kube)
+
+
+def test_scaling_to_zero_is_impossible_at_every_layer():
+    from agents.remediation_agent.server import MAX_REPLICAS
+    from mcp_servers.k8s.server import ALLOWED_NAMESPACES
+
+    assert "scale_down" not in ActionType.__args__ and MAX_REPLICAS == 5 and ALLOWED_NAMESPACES == ("shop",)

@@ -36,6 +36,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from agents.common.auth import HumanAuth  # noqa: E402
 from agents.common.errors import INTERNAL, RATE_LIMITED, AgentError  # noqa: E402
 from agents.common.schema import RootCauseReport  # noqa: E402
 from scripts.investigate import COMMANDER_URL, investigate  # noqa: E402
@@ -290,9 +291,11 @@ async def evaluate(args: argparse.Namespace) -> int:
     if rows:
         print(f"Resuming {used_model} ({mode}): {len(rows)} done, {len(todo)} to go: {' '.join(todo) or '-'}")
 
+    human = HumanAuth.from_keys()  # the eval runs as a person would: through the gateway, with a human credential
+
     async def ask(window: int) -> RootCauseReport:
         nonlocal used_model
-        reply = await investigate(window_minutes=window, url=args.url, timeout_s=args.timeout)
+        reply = await investigate(window_minutes=window, url=args.url, timeout_s=args.timeout, auth=human)
         report = RootCauseReport.model_validate(reply.data)
         used_model = report.stats.model
         if expected_model and used_model != expected_model:

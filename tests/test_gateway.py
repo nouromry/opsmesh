@@ -9,14 +9,19 @@ from contextlib import AsyncExitStack
 import httpx
 import pytest
 
+from mcp_types.methods import validate_server_result
+
+from gateway.app import MCP_PROTOCOL_VERSION
 from gateway.config import UnsafeModeRefused, governance_mode
 from gateway.decisions import fingerprint
 from gateway.policy import Decision, OpaPolicy
+from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     StubPolicy,
     a2a_body,
     call_body,
     client,
+    dry_run,
     human,
     make_gateway,
     make_keys,
@@ -46,8 +51,10 @@ def keys(keydir):
 
 @pytest.fixture
 async def router(keydir):
+    kube = FakeKube.shop()
+    bad_deploy(kube)  # gives inventory a revision to roll back to
     async with AsyncExitStack() as stack:
-        yield await upstreams(stack, keydir)
+        yield await upstreams(stack, keydir, kube)
 
 
 @pytest.fixture
@@ -83,14 +90,16 @@ async def test_allowed_tool_call_reaches_the_server_exactly_as_checked(gw, route
 
 
 async def test_k8s_policy_input_names_namespace_and_deployment_and_hides_the_token(gw, policy):
-    args = {"name": "inventory", "namespace": "shop", "confirm_token": "secret.token"}
+    args = {"name": "inventory", "namespace": "shop"}
     async with client(gw) as http:
-        await post_mcp(http, "k8s", call_body("rollback_deployment", args), token(gw, "remediation-agent"))
+        t = token(gw, "remediation-agent")
+        secret = await dry_run(http, t, "rollback_deployment", args)
+        await post_mcp(http, "k8s", call_body("rollback_deployment", args | {"confirm_token": secret}), t)
     i = policy.inputs[-1]
     assert (i["namespace"], i["deployment"], i["has_confirm_token"]) == ("shop", "inventory", True)
     assert "confirm_token" not in i["args"]
     logged = records(gw)[-1]["args"]
-    assert logged["confirm_token"] == fingerprint(json.dumps("secret.token")) and "secret.token" not in json.dumps(records(gw))
+    assert logged["confirm_token"] == fingerprint(json.dumps(secret)) and secret not in json.dumps(records(gw)[-1])
 
 
 # ---------- header smuggling and malformed requests ----------
@@ -187,6 +196,7 @@ async def test_policy_denial_reaches_the_agent_as_a_failed_tool_with_reasons(tmp
     assert res["isError"] and "namespace kube-system is not allowed" in res["content"][0]["text"]
     assert res["structuredContent"]["opsmesh_gateway"]["decision"] == "deny"
     assert router.seen == [] and records(gw)[-1]["blocked"] is True
+    validate_server_result("tools/call", MCP_PROTOCOL_VERSION, res)  # what the MCP SDK client checks
 
 
 async def test_policy_engine_down_means_deny(tmp_path, keys, router):

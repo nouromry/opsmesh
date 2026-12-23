@@ -248,7 +248,7 @@ async def test_expired_token():
     kube, clock = FakeKube.shop(), Clock()
     async with Client(server(kube, clock=clock)) as c:
         token = await dry_token(c)
-        clock.t += 301
+        clock.t += 601  # TTL_S is 600
         msg = error_text(await c.call_tool("scale_deployment", {"name": "frontend", "replicas": 3, "confirm_token": token}))
     assert "expired" in msg and kube.writes == []
 

@@ -90,51 +90,144 @@ def test_reset_removes_env_that_scenarios_patch_in():
     for name in patched - declared:
         assert f"{name}-" in reset, name
 
-# ---------------- investigate.py --apply (TEMPORARY until Phase 4) and run_all ----------------
+# ---------------- investigate.py --apply, approve.py and run_all ----------------
 
-def proposed_plan():
-    from agents.common.schema import ActionPlan
+def human_auth():
+    from agents.common.auth import HumanAuth
+    from gateway.keys import new_private_key
 
+    return HumanAuth("alice", new_private_key())
+
+
+def proposed_plan(ticket=None):
+    from agents.common.schema import ActionPlan, ApprovalTicket
+
+    ticket = ticket or ApprovalTicket(status="pending", approval_id="apr-1", expires_at="2026-12-23T10:10:00Z",
+                                      risk="high", reasons=["rollback needs approval"])
     return ActionPlan(incident_id="inc-1", status="proposed", action="rollback_deployment", target="inventory",
-                      tool="rollback_deployment", args={"to_revision": 2}, confirm_token="tok",
-                      diff=[{"field": "version", "before": "v1.1.0", "after": "v1.0.0"}], risk="medium",
+                      tool="rollback_deployment", args={"to_revision": 2}, approval=ticket,
+                      diff=[{"field": "version", "before": "v1.1.0", "after": "v1.0.0"}], risk="high",
                       rollback_plan="rollback_deployment to_revision=3", reason="bad release")
 
 
-@pytest.mark.parametrize("answer", ["", "n", "no", "yes please"])
-def test_apply_needs_an_explicit_y(monkeypatch, capsys, answer):
+def approval_server(states, seen):
+    """A fake gateway: each GET /approvals/apr-1 returns the next state."""
+    import httpx
+
+    def handle(request):
+        seen.append(request)
+        if not request.headers.get("authorization", "").startswith("Bearer "):
+            return httpx.Response(401, json={"error": "no token"})
+        if not states:
+            return httpx.Response(404, json={"error": "no such approval"})
+        return httpx.Response(200, json=states.pop(0))
+    return handle
+
+
+async def test_apply_waits_for_the_gateway_and_never_writes_itself():
+    import httpx
+
+    from scripts.investigate import wait_for_approval
+
+    seen = []
+    states = [{"id": "apr-1", "status": "pending"}, {"id": "apr-1", "status": "pending"},
+              {"id": "apr-1", "status": "executed", "message": "applied by the gateway after approval by bob"}]
+    result = await wait_for_approval("apr-1", human_auth(), "http://gw", 0,
+                                     httpx.MockTransport(approval_server(states, seen)))
+    assert result["status"] == "executed"
+    assert [(r.method, r.url.path) for r in seen] == [("GET", "/approvals/apr-1")] * 3  # it only reads
+
+
+async def test_a_lost_approval_ends_the_wait():
+    import httpx
+
+    from scripts.investigate import wait_for_approval
+
+    result = await wait_for_approval("apr-1", human_auth(), "http://gw", 0, httpx.MockTransport(approval_server([], [])))
+    assert result["status"] == "lost"
+
+
+@pytest.mark.parametrize("final,code", [("executed", 0), ("denied", 3), ("expired", 3), ("failed", 3)])
+def test_apply_exit_code_follows_the_approval(monkeypatch, capsys, final, code):
     import scripts.investigate as inv
 
-    monkeypatch.setattr("builtins.input", lambda _: answer)
-    monkeypatch.setattr(inv, "apply", lambda *a, **k: pytest.fail("applied without a 'y'"))
-    assert inv.review_and_apply({"action_plan": proposed_plan().model_dump(mode="json")}, "http://x") == 0
+    async def fake_wait(approval_id, auth, gateway, poll_s):
+        assert approval_id == "apr-1"
+        return {"id": approval_id, "status": final, "message": final}
+
+    monkeypatch.setattr(inv, "wait_for_approval", fake_wait)
+    assert inv.follow_approval({"action_plan": proposed_plan().model_dump(mode="json")}, human_auth()) == code
     out = capsys.readouterr().out
-    assert "v1.1.0 -> v1.0.0" in out and "Not applied." in out
+    assert "scripts/approve.py approve apr-1" in out and final.upper() in out
 
 
-def test_apply_sends_the_plan_unchanged_on_y(monkeypatch, capsys):
+def test_apply_with_nothing_proposed_waits_for_nothing(monkeypatch, capsys):
     import scripts.investigate as inv
-    from agents.common.schema import ApplyResult
+    from agents.common.schema import ApprovalTicket
+
+    monkeypatch.setattr(inv, "wait_for_approval", lambda *a: pytest.fail("waited"))
+    assert inv.follow_approval({"action_plan": None}, human_auth()) == 0
+    assert "Nothing to approve" in capsys.readouterr().out
+    refused = proposed_plan(ApprovalTicket(status="refused", message="kill switch"))
+    assert inv.follow_approval({"action_plan": refused.model_dump(mode="json")}, human_auth()) == 3
+
+
+def approve_args(command, **kw):
+    import argparse
+
+    return argparse.Namespace(command=command, id=kw.pop("id", "apr-1"), yes=kw.pop("yes", False),
+                              reason=kw.pop("reason", "no"), all=False, mode=None, **kw)
+
+
+PENDING = {"id": "apr-1", "status": "pending", "risk": "high", "incident_id": "inc-1", "requested_by": "remediation-agent",
+           "tool": "rollback_deployment", "args": {"name": "inventory", "namespace": "shop"}, "args_hash": "sha256:abc",
+           "diff": [{"field": "version", "before": "v1.1.0", "after": "v1.0.0"}], "reasons": ["needs approval"],
+           "expires_at": "2026-12-23T10:10:00Z"}
+
+
+def fake_gateway(sent):
+    import httpx
+
+    from scripts.approve import Gateway
+
+    def handle(request):
+        sent.append((request.method, request.url.path, request.content))
+        if request.method == "GET":
+            return httpx.Response(200, json=PENDING)
+        return httpx.Response(200, json=PENDING | {"status": "executed", "message": "applied by the gateway"})
+    return Gateway(human_auth(), "http://gw", httpx.MockTransport(handle))
+
+
+def test_approve_shows_the_change_and_sends_the_hash_it_showed(capsys):
+    import json
+
+    from scripts.approve import run
 
     sent = []
-
-    async def fake_apply(plan, url):
-        sent.append(plan)
-        return ApplyResult(applied=True, action=plan.action, target=plan.target, tool=plan.tool,
-                           diff=plan.diff, message="applied")
-
-    monkeypatch.setattr("builtins.input", lambda _: "y")
-    monkeypatch.setattr(inv, "apply", fake_apply)
-    assert inv.review_and_apply({"action_plan": proposed_plan().model_dump(mode="json")}, "http://x") == 0
-    assert sent == [proposed_plan()]
+    assert run(approve_args("approve"), fake_gateway(sent), ask=lambda _: "approve") == 0
+    out = capsys.readouterr().out
+    assert "v1.1.0 -> v1.0.0" in out and "sha256:abc" in out and "applied by the gateway" in out
+    assert sent[-1][:2] == ("POST", "/approvals/apr-1/approve") and json.loads(sent[-1][2]) == {"args_hash": "sha256:abc"}
 
 
-def test_apply_with_nothing_proposed_asks_nothing(monkeypatch, capsys):
-    import scripts.investigate as inv
+@pytest.mark.parametrize("answer", ["", "y", "yes", "n"])
+def test_approve_needs_the_word_approve(answer):
+    from scripts.approve import run
 
-    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("asked"))
-    assert inv.review_and_apply({"action_plan": None}, "http://x") == 0
-    assert "Nothing to apply" in capsys.readouterr().out
+    sent = []
+    assert run(approve_args("approve"), fake_gateway(sent), ask=lambda _: answer) == 2
+    assert [m for m, *_ in sent] == ["GET"]
+
+
+def test_deny_sends_the_reason():
+    import json
+
+    from scripts.approve import run
+
+    sent = []
+    run(approve_args("deny", reason="not during the sale"), fake_gateway(sent))
+    assert sent[-1][:2] == ("POST", "/approvals/apr-1/deny")
+    assert json.loads(sent[-1][2]) == {"reason": "not during the sale"}
 
 
 def test_run_all_refuses_unknown_agents(monkeypatch):

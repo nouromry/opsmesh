@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from agents.common.a2a import AgentOutput
+from agents.common.auth import AuthHook
 from agents.common.errors import AgentError
 from agents.common.identity import McpAccess
 from agents.common.llm import LLM, MeteredLLM, ask_json, parse_json, schema_prompt
@@ -64,8 +65,9 @@ def resolve(access: tuple[McpAccess, ...], overrides: dict[str, Any] | None = No
 
 class Specialist:
     def __init__(self, name: str, llm: LLM, endpoints: list[tuple[McpAccess, Any]], instructions: str,
-                 budget: Budget | None = None):
+                 budget: Budget | None = None, auth: AuthHook | None = None):
         self.name = name
+        self.auth = auth
         self.llm = llm
         self.endpoints = endpoints
         self.instructions = instructions
@@ -88,7 +90,7 @@ class Specialist:
         )
         user = f"Question: {req.question}\nOnly look at the last {req.window_minutes} minutes."
         try:
-            loop = await self._gather(llm, system, user, trace, req.window_minutes)
+            loop = await self._gather(llm, system, user, trace, req.window_minutes, req.incident_id)
             draft = await self._conclude(llm, loop, req)
         except AgentError as e:
             e.llm_calls = llm.calls
@@ -118,13 +120,13 @@ class Specialist:
             ),
         )
 
-    async def _gather(self, llm: LLM, system: str, user: str, trace: Trace, window: int) -> LoopResult:
+    async def _gather(self, llm: LLM, system: str, user: str, trace: Trace, window: int, incident_id: str) -> LoopResult:
         async def loop(box: ToolBox) -> LoopResult:
             result = await run_tool_loop(llm, box, system, user, trace, self.budget, limit_to_window(window))
             result.unavailable = box.unavailable
             return result
 
-        return await with_tools(self.endpoints, self.name, loop)
+        return await with_tools(self.endpoints, self.name, loop, self.auth, incident_id)
 
     async def _conclude(self, llm: LLM, loop: LoopResult, req: SpecialistRequest) -> FindingsDraft:
         """Use the loop's answer if it is valid; otherwise ask once more with just the evidence."""

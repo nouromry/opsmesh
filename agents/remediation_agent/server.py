@@ -5,8 +5,10 @@ look at the current state first, with read tools only. Code then checks the choi
 arguments, runs the write tool as a dry-run and returns an ActionPlan with the diff and a
 confirm_token. The agent never applies a change by itself.
 
-Apply: a separate code path with no LLM. It runs exactly the plan's tool and arguments with the
-plan's confirm_token, which k8s-mcp only accepts for the change that was dry-run.
+Request approval: a separate code path with no LLM, called by the commander once it has checked
+the plan. It sends exactly the plan's tool, arguments and confirm_token. The governance gateway
+does not forward that call: its policy says require_approval, so it holds the request as a pending
+approval until a human approves it, then sends it itself. Without a gateway nothing is sent.
 """
 
 from __future__ import annotations
@@ -31,8 +33,8 @@ from agents.common.schema import (
     ActionChoice,
     ActionPlan,
     AgentStats,
-    ApplyRequest,
-    ApplyResult,
+    ApprovalRequest,
+    ApprovalTicket,
     PlanRequest,
 )
 from agents.common.security import UNTRUSTED_RULES, wrap_untrusted
@@ -41,7 +43,6 @@ from agents.common.toolbox import ToolBox, with_tools
 from agents.common.trace import Trace, configure_logging
 from agents.identities import K8S_WRITE_TOOLS, REMEDIATION
 
-APPLY_REFUSED = "apply_refused"
 RISK_ORDER = ["low", "medium", "high"]
 ALLOWED_ARGS = {"restart_deployment": set(), "rollback_deployment": {"to_revision"},
                 "scale_deployment": {"replicas"}, "patch_resources": {"memory_limit_mi"}}
@@ -83,9 +84,9 @@ class Remediation:
         self.budget = budget or Budget(max_tool_calls=4, max_tokens=30_000, max_seconds=90)
 
     async def handle(self, payload: dict[str, Any], _text: str) -> AgentOutput:
-        if payload.get("mode") == "apply":
-            result = await self.apply(ApplyRequest.model_validate(payload))
-            return AgentOutput("apply-result", result.model_dump(mode="json"), result.to_markdown())
+        if payload.get("mode") == "request_approval":
+            ticket = await self.request_approval(ApprovalRequest.model_validate(payload))
+            return AgentOutput("approval-ticket", ticket.model_dump(mode="json"))
         plan = await self.plan(PlanRequest.model_validate(payload))
         return AgentOutput("action-plan", plan.model_dump(mode="json"))
 
@@ -136,7 +137,7 @@ class Remediation:
             return finish(plan, loop.stopped_by, loop.tool_calls)
 
         try:
-            return await with_tools(self.endpoints, self.identity.name, work)
+            return await with_tools(self.endpoints, self.identity.name, work, self.identity.auth, report.incident_id)
         except AgentError as e:
             e.llm_calls = llm.calls
             raise
@@ -196,29 +197,35 @@ class Remediation:
             reason=choice.reason or f"{action} on {target}",
         )
 
-    # ---------- apply ----------
-    # TEMPORARY (Phase 3): the only approval is the person answering "Apply? [y/N]" in
-    # scripts/investigate.py. Phase 4 replaces this with the governance gateway's approval step
-    # (policy check, human approver identity, audit record) in front of this path.
+    # ---------- request approval ----------
 
-    async def apply(self, req: ApplyRequest) -> ApplyResult:
+    async def request_approval(self, req: ApprovalRequest) -> ApprovalTicket:
         plan = req.plan
         if plan.status != "proposed" or not plan.confirm_token or plan.tool not in K8S_WRITE_TOOLS:
-            raise AgentError(BAD_REQUEST, "Only a proposed plan with a confirm_token can be applied.")
+            raise AgentError(BAD_REQUEST, "Only a proposed plan with a confirm_token can be submitted.")
         if plan.tool != EXECUTABLE.get(plan.action) or not set(plan.args) <= ALLOWED_ARGS[plan.tool]:
             raise AgentError(BAD_REQUEST, "The plan's tool or arguments do not match its action.")
+        if not self.identity.auth.governed:
+            return ApprovalTicket(status="not_requested", message="No governance gateway is configured, so nothing "
+                                  "can be approved or applied. The dry-run stands as a proposal.")
         trace = Trace(plan.incident_id, self.identity.name)
 
-        async def work(box: ToolBox) -> ApplyResult:
+        async def work(box: ToolBox) -> ApprovalTicket:
             args = {"name": plan.target, "namespace": plan.namespace, **plan.args, "confirm_token": plan.confirm_token}
             result = await self._call(box, trace, plan.tool, args)
+            out = result.structured_content or {}
+            gate = out.get("opsmesh_gateway") if isinstance(out, dict) else None
+            if result.is_error and isinstance(gate, dict) and gate.get("decision") == "require_approval":
+                return ApprovalTicket(status="pending", approval_id=gate.get("approval_id"),
+                                      expires_at=gate.get("expires_at"), risk=gate.get("risk"),
+                                      reasons=list(gate.get("reasons") or []), message=_text(result))
             if result.is_error:
-                raise AgentError(APPLY_REFUSED, f"k8s-mcp refused to apply: {_text(result)}")
-            out = result.structured_content
-            return ApplyResult(applied=True, action=plan.action, target=f"{plan.namespace}/{plan.target}",
-                               tool=plan.tool, diff=out.get("diff", []), message="Applied the reviewed change.")
+                return ApprovalTicket(status="refused", message=_text(result))
+            # Only when the gateway is in monitor or off mode: the change went through unapproved.
+            return ApprovalTicket(status="applied", diff=out.get("diff", []),
+                                  message="Applied without approval: the governance gateway is not enforcing.")
 
-        return await with_tools(self.endpoints, self.identity.name, work)
+        return await with_tools(self.endpoints, self.identity.name, work, self.identity.auth, plan.incident_id)
 
 
 def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | None = None,
@@ -232,9 +239,10 @@ def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | 
             AgentSkill(id="plan-remediation", name="Plan remediation",
                        description="Takes a root-cause report; returns an ActionPlan (dry-run diff, risk, confirm token, rollback plan).",
                        tags=["remediation", "kubernetes", "dry-run"]),
-            AgentSkill(id="apply-plan", name="Apply an approved plan",
-                       description="TEMPORARY until Phase 4: applies a plan a human approved, using its confirm token.",
-                       tags=["remediation", "apply"]),
+            AgentSkill(id="request-approval", name="Request approval",
+                       description="Takes a checked plan; hands its write to the governance gateway, which holds it "
+                                   "until a human approves it. Returns the approval ticket.",
+                       tags=["remediation", "approval"]),
         ],
     )
     return build_app(card, agent.handle, auth=identity.auth)

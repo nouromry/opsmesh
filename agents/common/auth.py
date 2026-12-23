@@ -171,3 +171,31 @@ class _McpAuth(httpx2.Auth):
         for key, value in (await self.hook.headers(self.incident_id)).items():
             request.headers[key] = value
         yield request
+
+
+class HumanAuth(AuthHook):
+    """A person's credential, for scripts/investigate.py and scripts/approve.py: every call gets a fresh
+    short token signed with the person's own key (.keys/humans/<name>.pem). Never given to an agent."""
+
+    def __init__(self, name: str, private_pem: bytes):
+        super().__init__(None)
+        self.human = name
+        self._pem = private_pem
+
+    @classmethod
+    def from_keys(cls, name: str | None = None, keys_dir: str | Path | None = None) -> HumanAuth:
+        name = name or os.getenv("OPSMESH_HUMAN") or "operator"
+        root = Path(keys_dir or os.getenv("OPSMESH_KEYS") or Path(__file__).resolve().parents[2] / ".keys")
+        return cls(name, read_key(root / "humans" / f"{name}.pem"))
+
+    def bearer(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {human_token(self.human, self._pem)}"}
+
+    async def headers(self, incident_id: str | None = None) -> dict[str, str]:
+        return self.bearer() | ({INCIDENT_HEADER: incident_id} if incident_id else {})
+
+    def mcp_auth(self, incident_id: str | None = None) -> None:
+        return None  # people do not call tools
+
+    def sign_card(self, card: Any) -> Any:
+        return card

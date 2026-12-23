@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-TTL_S = 300
+TTL_S = 600  # a pending approval can never outlive its token, and people need time to review
 
 
 class TokenError(ValueError):

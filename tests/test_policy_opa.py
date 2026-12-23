@@ -14,10 +14,12 @@ from agents.common.auth import AUDIENCE, ISSUER
 from gateway.app import Call
 from gateway.policy import Decision, OpaPolicy
 from tests.conftest import POLICIES, opa_binary
+from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     a2a_body,
     call_body,
     client,
+    dry_run,
     make_gateway,
     make_keys,
     post_a2a,
@@ -44,8 +46,10 @@ def keys(keydir):
 
 @pytest.fixture
 async def router(keydir):
+    kube = FakeKube.shop()
+    bad_deploy(kube)  # gives inventory a revision to roll back to
     async with AsyncExitStack() as stack:
-        yield await upstreams(stack, keydir)
+        yield await upstreams(stack, keydir, kube)
 
 
 @pytest.fixture
@@ -123,11 +127,12 @@ async def test_only_the_remediation_agent_may_dry_run_writes(gw, router):
 
 async def test_apply_needs_approval(gw, router):
     async with client(gw) as http:
-        r = await post_mcp(http, "k8s", call_body("rollback_deployment", {"name": "inventory", "confirm_token": "x.y"}),
-                           token(gw, "remediation-agent"))
+        t = token(gw, "remediation-agent")
+        secret = await dry_run(http, t, "rollback_deployment", {"name": "inventory"})
+        r = await post_mcp(http, "k8s", call_body("rollback_deployment", {"name": "inventory", "confirm_token": secret}), t)
     rec = records(gw)[-1]
-    assert (rec["decision"], rec["risk"], rec["forwarded"]) == ("require_approval", "high", False)
-    assert result_of(r)["isError"] and router.seen == []
+    assert (rec["decision"], rec["risk"], rec["forwarded"], rec["status"]) == ("require_approval", "high", False, 202)
+    assert result_of(r)["isError"] and len(router.seen) == 1  # only the dry-run reached k8s-mcp
 
 
 async def test_tool_call_budget_holds_across_a_restart(tmp_path, keys, router, opa_url):
@@ -157,11 +162,13 @@ async def test_blast_radius_after_an_applied_write(gw, router):
     gw.record(Call("mcp", "/mcp/k8s", incident="inc-1"), Decision("allow"), forwarded=True, status=200,
               event="execution", applied_write="shop/checkout")
     async with client(gw) as http:
+        t = token(gw, "remediation-agent")
+        first = await dry_run(http, t, "restart_deployment", {"name": "inventory"})
+        second = await dry_run(http, t, "restart_deployment", {"name": "checkout"}, incident="inc-2")
         same_incident = await post_mcp(http, "k8s", call_body("restart_deployment", {"name": "inventory",
-                                       "confirm_token": "x.y"}), token(gw, "remediation-agent"))
+                                       "confirm_token": first}), t)
         same_deployment = await post_mcp(http, "k8s", call_body("restart_deployment", {"name": "checkout",
-                                         "confirm_token": "x.y"}, incident="inc-2"), token(gw, "remediation-agent"),
-                                         incident="inc-2")
+                                         "confirm_token": second}, incident="inc-2"), t, incident="inc-2")
     assert "blast radius: incident inc-1 already had 1 applied change" in text(same_incident)
     assert "shop/checkout was changed" in text(same_deployment)
-    assert router.seen == []
+    assert len(router.seen) == 2  # the two dry-runs; no apply reached k8s-mcp

@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 
 from mcp import Client
 
+from agents.common.auth import INCIDENT_META, AuthHook
 from agents.common.errors import TOOLS_UNAVAILABLE, AgentError
 from agents.common.identity import McpAccess
 
@@ -21,24 +22,29 @@ class ToolBox:
     _clients: dict[str, Client] = field(default_factory=dict)  # every allowed tool (LLM and code)
     code_only: set[str] = field(default_factory=set)
     unavailable: list[str] = field(default_factory=list)  # endpoints that could not be opened
+    incident_id: str | None = None
 
     async def call(self, name: str, args: dict[str, Any]) -> Any:
         if name not in self._clients:
             raise KeyError(name)
-        return await self._clients[name].call_tool(name, args)
+        meta = {INCIDENT_META: self.incident_id} if self.incident_id else None  # the gateway ties the call to it
+        return await self._clients[name].call_tool(name, args, meta=meta)
 
 
-async def with_tools(endpoints: list[tuple[McpAccess, Any]], agent: str, fn: Callable[[ToolBox], Awaitable[T]]) -> T:
+async def with_tools(endpoints: list[tuple[McpAccess, Any]], agent: str, fn: Callable[[ToolBox], Awaitable[T]],
+                     auth: AuthHook | None = None, incident_id: str | None = None) -> T:
     """Run `fn` with every reachable endpoint open. `endpoints` pairs an access rule with a URL or an
-    in-process server. An endpoint that is down is skipped and reported in `unavailable`."""
+    in-process server. An endpoint that is down is skipped and reported in `unavailable`. URLs are
+    called with the agent's credential (`auth`) and the incident id."""
     failure: AgentError | None = None
     result: Any = None
     try:
         async with AsyncExitStack() as stack:
-            box = ToolBox()
+            box = ToolBox(incident_id=incident_id)
             for access, target in endpoints:
                 try:
-                    client = await stack.enter_async_context(Client(target))
+                    http_auth = auth.mcp_auth(incident_id) if auth is not None and isinstance(target, str) else None
+                    client = await stack.enter_async_context(Client(target, auth=http_auth) if http_auth else Client(target))
                     listed = (await client.list_tools()).tools
                 except Exception:
                     box.unavailable.append(access.server)

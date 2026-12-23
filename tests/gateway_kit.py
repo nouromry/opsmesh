@@ -145,6 +145,14 @@ async def post_mcp(http: httpx.AsyncClient, route: str, body: dict, token: str |
     return await http.post(f"/mcp/{route}", content=json.dumps(body), headers=mcp_headers(body, token, incident, **override))
 
 
+async def dry_run(http: httpx.AsyncClient, token: str, tool: str, args: dict, incident: str = "inc-1") -> str:
+    """Runs a write as a dry-run through the gateway and returns its confirm_token."""
+    r = await post_mcp(http, "k8s", call_body(tool, args, incident), token, incident)
+    out = result_of(r)
+    assert out.get("isError") is False, out
+    return out["structuredContent"]["confirm_token"]
+
+
 def a2a_body(payload: dict, incident: str | None = "inc-1", method: str = "SendMessage") -> dict:
     message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"data": payload, "mediaType": "application/json"}]}
     if incident:

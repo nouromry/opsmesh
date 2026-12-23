@@ -13,6 +13,7 @@ body that was checked. Anything not recognised is denied, and every decision is 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -32,6 +33,7 @@ from agents.common.auth import INCIDENT_HEADER, INCIDENT_META
 from agents.common.schema import INCIDENT_ID
 from agents.identities import ALL as IDENTITIES
 from agents.identities import K8S_WRITE_TOOLS
+from gateway.approvals import Approval, Approvals, DryRun, args_hash
 from gateway.cards import CardRejected, verify_card
 from gateway.config import Settings, policy_version
 from gateway.decisions import DecisionLog, now_iso
@@ -42,7 +44,7 @@ from gateway.policy import Decision, Policy
 from gateway.registry import A2A_UPSTREAMS, HUMAN_A2A_PEERS, MCP_UPSTREAMS, scopes_for, upstream
 from gateway.screen import screen_tools
 from gateway.state import KILL_MODES, REPLAY_WINDOW_S, Counters, KillSwitch
-from gateway.tokens import AuthError, Authenticator, Principal
+from gateway.tokens import GATEWAY, AuthError, Authenticator, Principal
 
 log = logging.getLogger("opsmesh.gateway")
 
@@ -155,8 +157,9 @@ def _jsonrpc_error(request_id: Any, status: int, code: int, message: str, data: 
 
 def _tool_result(request_id: Any, text: str, structured: dict[str, Any]) -> JSONResponse:
     """A tools/call answer the agent loop reads as a failed tool, with the gateway's reasons."""
-    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {
-        "content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": True}})
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {  # resultType is required since 2026-07-28
+        "resultType": "complete", "content": [{"type": "text", "text": text}], "structuredContent": structured,
+        "isError": True}})
 
 
 # ---------- the gateway ----------
@@ -185,6 +188,8 @@ class Gateway:
         log.info("rebuilt counters, kill switch and pin blocks from %d decision log records", replayed)
         self.http = httpx.AsyncClient(transport=upstream_transport, timeout=settings.mcp_timeout_s)
         self.cards: dict[str, float] = {}  # agent -> when its card last verified
+        self.approvals = Approvals()
+        self._approving = asyncio.Lock()
 
     # ----- shared steps -----
 
@@ -335,18 +340,51 @@ class Gateway:
                 call.args = arguments
             call.principal = self.authenticate(request)
             self.precheck(call)
+            extra = self.bind_to_dry_run(call)
         except Rejected as e:
             if self.s.mode == "monitor" and not e.reason.startswith("kill switch"):
                 return await self.pass_through(call, target, raw, request, Decision.deny(e.reason))
             return self.refuse(call, e)
 
         started = perf_counter()
-        decision = await self.decide(call)
+        decision = await self.decide(call, extra)
         decision_ms = round((perf_counter() - started) * 1000, 1)
+        if decision.decision == "require_approval" and self.s.mode == "enforce":
+            return self.hold_for_approval(call, decision, decision_ms)
         if self.enforced(decision):
             self.record(call, decision, forwarded=False, status=403, decision_ms=decision_ms)
             return self.denial(call, decision)
         return await self.forward_mcp(call, target, decision, decision_ms)
+
+    def bind_to_dry_run(self, call: Call) -> dict[str, Any] | None:
+        """An apply (a write with a confirm_token) must repeat a dry-run this gateway relayed: same agent,
+        tool and arguments, not expired. Its diff, not the agent's word, says what will change."""
+        token = call.args.get("confirm_token")
+        if call.method != "tools/call" or not token or call.route != "/mcp/k8s":
+            return None
+        dry = self.approvals.dry_run_for(str(token))
+        who = call.principal.name if call.principal else None
+        if dry is None or (dry.agent, dry.tool, dry.args_hash) != (who, call.tool, args_hash(call.route, call.tool, call.args)):
+            raise Rejected(403, "no dry-run of exactly this change went through the gateway for this confirm_token", -32003)
+        if dry.expires_at <= self.clock():
+            raise Rejected(403, "the dry-run for this confirm_token has expired; run it again", -32003)
+        return {"target": {"replicas_before": dry.replicas_before}}
+
+    def hold_for_approval(self, call: Call, decision: Decision, decision_ms: float | None) -> Response:
+        dry = self.approvals.dry_run_for(str(call.args.get("confirm_token")))
+        if dry is None or call.principal is None or call.body is None:  # bind_to_dry_run has checked all three
+            return self.refuse(call, Rejected(403, "no dry-run of exactly this change went through the gateway", -32003))
+        approval = self.approvals.create(
+            incident_id=call.incident, agent=call.principal.name, route=call.route, tool=call.tool or "",
+            args=call.args, token=str(call.args["confirm_token"]), dry=dry, risk=decision.risk,
+            reasons=decision.reasons, request=call.body, now=self.clock(), ttl_s=self.s.approval_ttl_s)
+        self.record(call, decision, forwarded=False, status=202, decision_ms=decision_ms, approval_id=approval.id,
+                    requested_by=call.principal.name)
+        detail = {"decision": "require_approval", "approval_id": approval.id, "expires_at": now_iso(approval.expires_at),
+                  "risk": approval.risk, "reasons": approval.reasons}
+        text = (f"Approval required: {approval.id} (risk {approval.risk}). The OpsMesh gateway holds this change until a "
+                f"human approves it; it expires at {detail['expires_at']}.")
+        return _tool_result(call.request_id, text, {"opsmesh_gateway": detail})
 
     async def forward_mcp(self, call: Call, target: str, decision: Decision, decision_ms: float | None) -> Response:
         body = call.body or {}
@@ -375,7 +413,28 @@ class Gateway:
         """Inspects or rewrites an MCP answer before the agent sees it."""
         if call.method == "tools/list" and r.status_code == 200:
             return self.after_tools_list(call, r)
+        if call.method == "tools/call" and call.route == "/mcp/k8s" and r.status_code == 200:
+            return r.status_code, r.content, self.after_write(call, r)
         return r.status_code, r.content, {}
+
+    def after_write(self, call: Call, r: httpx.Response) -> dict[str, Any]:
+        try:
+            out = r.json()["result"]
+            content = out.get("structuredContent") or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return {}
+        if out.get("isError") or not isinstance(content, dict):
+            return {}
+        if content.get("mode") == "dry_run" and content.get("confirm_token") and call.principal:
+            now = self.clock()
+            self.approvals.remember_dry_run(str(content["confirm_token"]), DryRun(
+                agent=call.principal.name, route=call.route, tool=call.tool or "",
+                args_hash=args_hash(call.route, call.tool or "", call.args), diff=content.get("diff") or [],
+                expires_at=now + float(content.get("expires_in_s") or 0), incident_id=call.incident), now)
+            return {"dry_run": True}
+        if content.get("mode") == "applied":  # monitor or off mode let an apply through
+            return {"applied_write": content.get("target")}
+        return {}
 
     def after_tools_list(self, call: Call, r: httpx.Response) -> tuple[int, bytes, dict[str, Any]]:
         """Pin check (rug pull), then description screen (tool poisoning), then only the caller's tools."""
@@ -633,6 +692,120 @@ class Gateway:
                     approved_by=call.principal.name)
         return JSONResponse({"route": route, "pinned": pin["hash"], "tools": sorted(pin["tools"])})
 
+    # ----- approvals (humans only) -----
+
+    async def approvals_list(self, request: Request) -> Response:
+        call = Call("admin", "/approvals", method="GET")
+        try:
+            self.human(request, "investigate", call)
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        status = request.query_params.get("status")
+        return JSONResponse({"approvals": [a.public() for a in self.approvals.listing(self.clock(), status)]})
+
+    async def approval_get(self, request: Request) -> Response:
+        call = Call("admin", "/approvals", method="GET")
+        try:
+            self.human(request, "investigate", call)
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        approval = self.approvals.get(request.path_params["id"], self.clock())
+        if approval is None:
+            return JSONResponse({"error": "no such approval (pending approvals are lost when the gateway restarts)"},
+                                status_code=404)
+        return JSONResponse(approval.public())
+
+    async def approval_decide(self, request: Request) -> Response:
+        """POST /approvals/{id}/approve {"args_hash"} or /deny {"reason"}. Approve sends the stored request."""
+        verb = request.path_params["verb"]
+        call = Call("approval", "/approvals", method=verb)
+        if verb not in ("approve", "deny"):
+            return self.refuse(call, Rejected(404, f"unknown approval action {verb}", -32601))
+        async with self._approving:  # one decision at a time: an approval can never run twice
+            try:
+                human = self.human(request, "approve", call)
+                approval = self.approvals.get(request.path_params["id"], self.clock())
+                if approval is None:
+                    raise Rejected(404, "no such approval (pending approvals are lost when the gateway restarts)")
+                call.route, call.tool, call.args, call.incident = approval.route, approval.tool, approval.args, approval.incident_id
+                if approval.status != "pending":
+                    raise Rejected(410 if approval.status == "expired" else 409, f"the approval is {approval.status}")
+                payload = json.loads(await self.body(request) or b"{}")
+                payload = payload if isinstance(payload, dict) else {}
+            except Rejected as e:
+                self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval")
+                return JSONResponse({"error": e.reason}, status_code=e.status)
+            except ValueError:
+                return JSONResponse({"error": "the body must be JSON"}, status_code=400)
+            fields = {"approval_id": approval.id, "requested_by": approval.requested_by}
+            if verb == "deny":
+                reason = str(payload.get("reason") or "no reason given")[:500]
+                approval.status, approval.decided_by, approval.decided_at = "denied", human.name, self.clock()
+                approval.message = f"denied by {human.name}: {reason}"
+                self.record(call, Decision.deny(approval.message, risk=approval.risk), forwarded=False, status=200,
+                            event="approval", denied_by=human.name, **fields)
+                return JSONResponse(approval.public())
+            if payload.get("args_hash") != approval.args_hash:
+                reason = "args_hash does not match this approval: approve exactly what you reviewed"
+                self.record(call, Decision.deny(reason), forwarded=False, status=409, event="approval", **fields)
+                return JSONResponse({"error": reason}, status_code=409)
+            approval.decided_by, approval.decided_at = human.name, self.clock()
+            self.record(call, Decision("allow", [f"approved by {human.name}"], approval.risk), forwarded=False,
+                        status=200, event="approval", approved_by=human.name, **fields)
+            await self.execute(approval, human.name)
+            return JSONResponse(approval.public(), status_code=200 if approval.status == "executed" else 409)
+
+    async def execute(self, approval: Approval, approved_by: str) -> None:
+        """The gateway sends the stored request itself, after checking policy again with the approval."""
+        agent = Principal("agent", approval.requested_by, frozenset(scopes_for(approval.requested_by, self.route_tools)))
+        params = approval.request.get("params") or {}
+        call = Call("mcp", approval.route, method="tools/call", tool=approval.tool, args=dict(params.get("arguments") or {}),
+                    incident=approval.incident_id, principal=agent, request_id=approval.request.get("id"),
+                    body=approval.request)
+        fields = {"approval_id": approval.id, "requested_by": approval.requested_by, "approved_by": approved_by,
+                  "executed_by": "gateway"}
+
+        def fail(decision: Decision, status: int, final: str = "failed") -> None:
+            approval.status, approval.message = final, "; ".join(decision.reasons)
+            call.principal = GATEWAY
+            self.record(call, decision, forwarded=False, status=status, event="execution", **fields)
+
+        if self.clock() >= approval.expires_at:  # never send a request whose confirm token has expired
+            return fail(Decision.deny("the confirm token expired before the approval"), 410, "expired")
+        try:
+            self.precheck(call)
+        except Rejected as e:
+            return fail(Decision.deny(e.reason), e.status)
+        decision = await self.decide(call, {"approval": {"approved": True, "approved_by": approved_by, "id": approval.id},
+                                            "target": {"replicas_before": approval.replicas_before}})
+        if decision.decision != "allow" and self.s.mode != "off":
+            return fail(decision, 403)
+        target = upstream(MCP_UPSTREAMS, approval.route.removeprefix("/mcp/"))
+        headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+                   "mcp-protocol-version": MCP_PROTOCOL_VERSION, "mcp-method": "tools/call", "mcp-name": approval.tool,
+                   "x-opsmesh-caller": "gateway", "x-opsmesh-on-behalf-of": approval.requested_by}
+        if approval.incident_id:
+            headers[INCIDENT_HEADER.lower()] = approval.incident_id
+        try:
+            r = await self.http.post(target, content=json.dumps(approval.request, separators=(",", ":")), headers=headers)
+            out = r.json()["result"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            return fail(Decision.deny(f"k8s-mcp could not be reached ({type(e).__name__})"), 502)
+        call.principal = GATEWAY
+        if out.get("isError"):
+            text = " ".join(c.get("text", "") for c in out.get("content", []) if isinstance(c, dict))[:500]
+            approval.status, approval.message = "failed", f"k8s-mcp refused: {text}"
+            self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=True, status=r.status_code,
+                        event="execution", upstream_error=text, **fields)
+            return
+        result = out.get("structuredContent") or {}
+        approval.status, approval.result = "executed", result
+        approval.message = f"applied by the gateway after approval by {approved_by}"
+        self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=True, status=r.status_code,
+                    event="execution", applied_write=result.get("target"), **fields)
+
     async def decisions(self, request: Request) -> Response:
         call = Call("admin", "/decisions", method="GET")
         try:
@@ -664,6 +837,9 @@ class Gateway:
             Route("/a2a/{agent}", self.a2a, methods=["POST"]),
             Route("/kill-switch", self.kill_switch, methods=["GET", "POST"]),
             Route("/decisions", self.decisions, methods=["GET"]),
+            Route("/approvals", self.approvals_list, methods=["GET"]),
+            Route("/approvals/{id}", self.approval_get, methods=["GET"]),
+            Route("/approvals/{id}/{verb:str}", self.approval_decide, methods=["POST"]),
             Route("/pins", self.pins_view, methods=["GET"]),
             Route("/pins/{route}", self.repin, methods=["POST"]),
         ]

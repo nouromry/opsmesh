@@ -47,6 +47,7 @@ def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | 
         resolve(identity.mcp, mcp),
         INSTRUCTIONS,
         budget,
+        identity.auth,
     )
     card = build_card(
         identity.name,

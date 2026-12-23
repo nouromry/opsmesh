@@ -24,8 +24,7 @@ from agents.common.errors import AGENT_UNAVAILABLE, RATE_LIMITED, AgentError
 from agents.common.llm import LLM, LiteLLMClient, MeteredLLM, ask_json
 from agents.common.schema import (
     ActionPlan,
-    ApplyRequest,
-    ApplyResult,
+    ApprovalTicket,
     InvestigationRequest,
     InvestigationStats,
     ReportDraft,
@@ -87,23 +86,10 @@ class Commander:
         self.call_timeout_s = call_timeout_s or float(os.getenv("AGENT_CALL_TIMEOUT_S", "300"))
 
     async def handle(self, payload: dict[str, Any], text: str) -> AgentOutput:
-        if "apply" in payload:
-            result = await self.apply(ApplyRequest(plan=ActionPlan.model_validate(payload["apply"])))
-            return AgentOutput("apply-result", result.model_dump(mode="json"), result.to_markdown())
         if not payload and text:
             payload = {"alert": text}
         report = await self.investigate(InvestigationRequest.model_validate(payload))
         return AgentOutput("root-cause-report", report.model_dump(mode="json"), report.to_markdown())
-
-    async def apply(self, req: ApplyRequest) -> ApplyResult:
-        """TEMPORARY (Phase 3): relays a plan the user approved in scripts/investigate.py to the
-        remediation agent. Phase 4 puts the governance gateway's approval step here."""
-        cards, _ = await self._discover(need_specialists=False)
-        remediation = next((c for c in cards.values() if _is_remediation(c)), None)
-        if remediation is None:
-            raise AgentError(AGENT_UNAVAILABLE, "The remediation agent is not reachable.")
-        reply = await call_agent(self.http, remediation, req.model_dump(mode="json"), self.call_timeout_s, self.auth)
-        return ApplyResult.model_validate(reply.data)
 
     async def investigate(self, req: InvestigationRequest) -> RootCauseReport:
         start = time.monotonic()
@@ -113,7 +99,7 @@ class Commander:
         trace = Trace(incident_id, NAME)
         remote_calls = 0  # LLM calls spent by specialists
         try:
-            found, gaps = await self._discover()
+            found, gaps = await self._discover(incident_id)
             remediation = next((c for c in found.values() if _is_remediation(c)), None)
             cards = {n: c for n, c in found.items() if not _is_remediation(c)}
             tasks = await self._plan(llm, req, cards)
@@ -157,12 +143,13 @@ class Commander:
         return report
 
     async def _attach_plan(self, trace: Trace, card: AgentCard, report: RootCauseReport) -> None:
-        """Ask the remediation agent for one dry-run change. A failure here never loses the report."""
+        """Ask the remediation agent for one dry-run change, check it, and have its write held by the
+        governance gateway for a human's approval. A failure here never loses the report."""
         started = time.monotonic()
         error = None
         try:
             reply = await call_agent(self.http, card, {"mode": "plan", "report": report.model_dump(mode="json")},
-                                     self.call_timeout_s, self.auth)
+                                     self.call_timeout_s, self.auth, report.incident_id)
             plan, note = check_plan(ActionPlan.model_validate(reply.data), report)
         except AgentError as e:
             error, plan, note = e.code, None, f"No action plan: {e.message}"
@@ -170,6 +157,9 @@ class Commander:
         except ValidationError:
             error, plan, note = "bad_plan", None, "No action plan: the remediation agent's answer had an unexpected format."
         trace.add("a2a_call", card.name, {"mode": "plan"}, time.monotonic() - started, error)
+        if plan is not None and plan.status == "proposed":
+            plan.approval = await self._request_approval(trace, card, plan)
+            plan.confirm_token = None  # from here on only the gateway needs it
         report.action_plan = plan
         if note:
             report.open_questions.append(note)
@@ -179,8 +169,23 @@ class Commander:
             report.stats.tokens += plan.stats.tokens
             report.stats.agents.append(plan.stats)
 
-    async def _discover(self, need_specialists: bool = True) -> tuple[dict[str, AgentCard], list[str]]:
-        found = await asyncio.gather(*(discover(self.http, u) for u in self.agent_urls), return_exceptions=True)
+    async def _request_approval(self, trace: Trace, card: AgentCard, plan: ActionPlan) -> ApprovalTicket:
+        started = time.monotonic()
+        try:
+            reply = await call_agent(self.http, card, {"mode": "request_approval", "plan": plan.model_dump(mode="json")},
+                                     self.call_timeout_s, self.auth, plan.incident_id)
+            ticket = ApprovalTicket.model_validate(reply.data)
+            error = None
+        except AgentError as e:
+            ticket, error = ApprovalTicket(status="refused", message=e.message), e.code
+        except ValidationError:
+            ticket, error = ApprovalTicket(status="refused", message="unexpected answer"), "bad_ticket"
+        trace.add("a2a_call", card.name, {"mode": "request_approval"}, time.monotonic() - started, error)
+        return ticket
+
+    async def _discover(self, incident_id: str | None = None) -> tuple[dict[str, AgentCard], list[str]]:
+        found = await asyncio.gather(*(discover(self.http, u, self.auth, incident_id) for u in self.agent_urls),
+                                     return_exceptions=True)
         cards = {c.name: c for c in found if isinstance(c, AgentCard)}
         gaps = []
         for problem in found:
@@ -188,7 +193,7 @@ class Commander:
                 gaps.append(problem.message)
             elif isinstance(problem, BaseException):
                 raise problem
-        if need_specialists and not [c for c in cards.values() if not _is_remediation(c)]:
+        if not [c for c in cards.values() if not _is_remediation(c)]:
             raise AgentError(AGENT_UNAVAILABLE, "No specialist agent is reachable. " + " ".join(gaps))
         return cards, gaps
 
@@ -217,7 +222,7 @@ class Commander:
         error: AgentError | None = None
         report: SpecialistReport | None = None
         try:
-            reply = await call_agent(self.http, card, req.model_dump(), self.call_timeout_s, self.auth)
+            reply = await call_agent(self.http, card, req.model_dump(), self.call_timeout_s, self.auth, req.incident_id)
             report = SpecialistReport.model_validate(reply.data)
             if report.agent != card.name:
                 error = AgentError(AGENT_UNAVAILABLE, "its answer is signed with another agent's name.")
@@ -259,12 +264,6 @@ def build(llm: LLM | None = None, agent_urls: list[str] | None = None, http: htt
                 description="Takes an alert or a question; returns a root-cause report as JSON and Markdown.",
                 tags=["incident", "root-cause", "report"],
                 examples=["HighErrorRate is firing on frontend. Find the root cause."],
-            ),
-            AgentSkill(
-                id="apply-plan",
-                name="Apply an approved plan",
-                description="TEMPORARY until Phase 4: sends a plan the user approved to the remediation agent.",
-                tags=["remediation", "apply"],
             ),
         ],
     )

@@ -180,8 +180,20 @@ class ActionChoice(BaseModel):
     reason: str = Field("", description="one sentence")
 
 
+class ApprovalTicket(BaseModel):
+    """What the governance gateway did with the request to apply a plan."""
+
+    status: Literal["pending", "applied", "refused", "not_requested"]
+    approval_id: str | None = None
+    expires_at: str | None = None
+    risk: Risk | None = None
+    reasons: list[str] = Field(default_factory=list)
+    message: str = ""
+    diff: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ActionPlan(BaseModel):
-    """A dry-run change waiting for a human. Applying it needs confirm_token; nothing ran yet."""
+    """A dry-run change. Applying it needs confirm_token and, through the gateway, a human's approval."""
 
     incident_id: str
     status: Literal["proposed", "no_action"]
@@ -192,10 +204,11 @@ class ActionPlan(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     diff: list[dict[str, Any]] = Field(default_factory=list)
     risk: Risk | None = None
-    confirm_token: str | None = None
+    confirm_token: str | None = None  # dropped from the report once the gateway holds the request
     expires_at: str | None = None
     rollback_plan: str | None = None
     reason: str = ""
+    approval: ApprovalTicket | None = None
     stats: AgentStats | None = None
     trace: list[TraceRecord] = Field(default_factory=list)
 
@@ -205,23 +218,11 @@ class PlanRequest(BaseModel):
     report: RootCauseReport
 
 
-class ApplyRequest(BaseModel):
-    mode: Literal["apply"] = "apply"
+class ApprovalRequest(BaseModel):
+    """Commander -> remediation agent: send this checked plan's write to the gateway, which holds it."""
+
+    mode: Literal["request_approval"] = "request_approval"
     plan: ActionPlan
-
-
-class ApplyResult(BaseModel):
-    applied: bool
-    action: str
-    target: str
-    tool: str
-    diff: list[dict[str, Any]] = Field(default_factory=list)
-    message: str = ""
-
-    def to_markdown(self) -> str:
-        lines = [f"# {'Applied' if self.applied else 'Not applied'}: {self.action} on {self.target}", "", _md(self.message)]
-        lines += [f"- {_md(str(d.get('field')))}: {_md(str(d.get('before')))} -> {_md(str(d.get('after')))}" for d in self.diff]
-        return "\n".join(lines) + "\n"
 
 
 class InvestigationStats(BaseModel):
@@ -287,7 +288,9 @@ def _plan_lines(plan: ActionPlan | None) -> list[str]:
         return []
     if plan.status == "no_action":
         return ["## Proposed change", f"None. {_md(plan.reason)}", ""]
+    applied = plan.approval is not None and plan.approval.status == "applied"
     return [
+        "## Change applied WITHOUT approval (governance was not enforcing)" if applied else
         "## Proposed change (dry-run only, NOT applied)",
         f"**{plan.action}** on {plan.namespace}/{plan.target} with `{plan.tool}` {_md(str(plan.args or ''))}  ",
         f"**Risk:** {plan.risk}  ",
@@ -296,9 +299,21 @@ def _plan_lines(plan: ActionPlan | None) -> list[str]:
         *[f"- {_md(str(d.get('field')))}: {_md(str(d.get('before')))} -> {_md(str(d.get('after')))}" for d in plan.diff],
         "",
         f"**To undo:** {_md(plan.rollback_plan or 'n/a')}  ",
-        f"**Expires:** {plan.expires_at}. Review and apply with `python scripts/investigate.py --apply`.",
+        _approval_line(plan),
         "",
     ]
+
+
+def _approval_line(plan: ActionPlan) -> str:
+    a = plan.approval
+    if a is None:
+        return f"**Expires:** {plan.expires_at}. No approval was requested."
+    if a.status == "pending":
+        return (f"**Approval:** pending as `{_md(a.approval_id or '')}` until {a.expires_at}. A human approves or denies it "
+                f"with `python scripts/approve.py approve {_md(a.approval_id or '')}`.")
+    if a.status == "applied":
+        return f"**Approval:** none. {_md(a.message)}"
+    return f"**Approval:** not requested. {_md(a.message)}"
 
 
 def _md(text: str) -> str:

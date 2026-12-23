@@ -1,4 +1,4 @@
-"""remediation-agent with FakeLLM and FakeKube: one dry-run plan per scenario, apply only with a token."""
+"""remediation-agent with FakeLLM and FakeKube: one dry-run plan per scenario; without a gateway nothing is applied."""
 
 from __future__ import annotations
 
@@ -9,9 +9,8 @@ from agents.commander import server as commander
 from agents.common.a2a import call_agent, discover
 from agents.common.errors import BAD_REQUEST, AgentError
 from agents.common.llm import FakeLLM, say, use_tools
-from agents.common.schema import ActionPlan, ApplyResult, RootCauseReport
+from agents.common.schema import ActionPlan, ApprovalTicket, RootCauseReport
 from agents.remediation_agent import server as remediation
-from agents.remediation_agent.server import APPLY_REFUSED
 from mcp_servers.k8s.confirm import ConfirmSigner
 from mcp_servers.k8s.server import build_server as build_k8s
 from tests.fake_kube import NOW, FakeKube, bad_deploy, template
@@ -131,7 +130,7 @@ async def test_remediation_llm_only_sees_read_tools():
     assert offered == {"list_pods", "describe_deployment", "get_rollout_history", "get_events"}
 
 
-# ---------------- apply ----------------
+# ---------------- request approval (the gateway holds the write; tests/test_gateway_approvals.py) ----------------
 
 async def bad_deploy_plan():
     kube = FakeKube.shop()
@@ -142,25 +141,11 @@ async def bad_deploy_plan():
     return kube, app, plan
 
 
-async def test_apply_runs_the_reviewed_plan_once():
+async def test_without_a_gateway_nothing_is_requested_or_applied():
     kube, app, plan = await bad_deploy_plan()
-    result = ApplyResult.model_validate(await send(app, {"mode": "apply", "plan": plan}))
-    assert result.applied and result.target == "shop/inventory" and len(writes(kube)) == 1
-    assert kube.deployments["inventory"]["spec"]["template"]["spec"]["containers"][0]["image"] == "opsmesh/shop:1.0.0"
-    with pytest.raises(AgentError) as e:
-        await send(app, {"mode": "apply", "plan": plan})  # same token again
-    assert e.value.code == APPLY_REFUSED and "already used" in e.value.message and len(writes(kube)) == 1
-
-
-async def test_apply_a_scale_plan_after_the_a2a_round_trip():
-    """Numbers come back from A2A as floats (2.0); the token must still match the reviewed change."""
-    kube = FakeKube.shop()
-    app = app_for(kube, FakeLLM([choose("scale_up", "checkout")]))
-    rep = report("checkout", ("scale_up", "checkout", "low"))
-    plan = await send(app, {"mode": "plan", "report": rep.model_dump(mode="json")})
-    assert plan["args"] == {"replicas": 2}
-    assert ApplyResult.model_validate(await send(app, {"mode": "apply", "plan": plan})).applied
-    assert kube.deployments["checkout"]["spec"]["replicas"] == 2
+    ticket = ApprovalTicket.model_validate(await send(app, {"mode": "request_approval", "plan": plan}))
+    assert ticket.status == "not_requested" and "No governance gateway" in ticket.message
+    assert writes(kube) == [] and len(dry_runs(kube)) == 1
 
 
 @pytest.mark.parametrize("given,expected", [(0, "no_action"), (1, "no_action"), (6, "no_action"), (3, "proposed")])
@@ -170,31 +155,36 @@ async def test_scale_up_takes_explicit_values_literally(given, expected):
     assert plan.status == expected
 
 
-@pytest.mark.parametrize("change,code", [
-    ({"args": {"to_revision": 2}}, APPLY_REFUSED),  # token was for the default revision
-    ({"target": "checkout"}, APPLY_REFUSED),
-    ({"tool": "scale_deployment"}, BAD_REQUEST),  # tool no longer matches the action
-    ({"args": {"replicas": 0}}, BAD_REQUEST),  # argument the tool's action does not take
-    ({"confirm_token": None}, BAD_REQUEST),
-    ({"status": "no_action"}, BAD_REQUEST),
+@pytest.mark.parametrize("change", [
+    {"tool": "scale_deployment"},  # tool no longer matches the action
+    {"args": {"replicas": 0}},  # argument the tool's action does not take
+    {"confirm_token": None},
+    {"status": "no_action"},
 ])
-async def test_apply_refuses_an_altered_plan(change, code):
+async def test_request_approval_refuses_an_altered_plan(change):
     kube, app, plan = await bad_deploy_plan()
     with pytest.raises(AgentError) as e:
-        await send(app, {"mode": "apply", "plan": plan | change})
-    assert e.value.code == code and writes(kube) == []
+        await send(app, {"mode": "request_approval", "plan": plan | change})
+    assert e.value.code == BAD_REQUEST and writes(kube) == []
 
 
 async def test_another_namespace_cannot_even_be_expressed():
     kube, app, plan = await bad_deploy_plan()
     with pytest.raises(AgentError) as e:
-        await send(app, {"mode": "apply", "plan": plan | {"namespace": "kube-system"}})
+        await send(app, {"mode": "request_approval", "plan": plan | {"namespace": "kube-system"}})
     assert e.value.code == BAD_REQUEST and writes(kube) == []
+
+
+async def test_the_old_apply_mode_is_gone():
+    kube, app, plan = await bad_deploy_plan()
+    with pytest.raises(AgentError):
+        await send(app, {"mode": "apply", "plan": plan})
+    assert writes(kube) == []
 
 
 # ---------------- through the commander ----------------
 
-async def test_commander_attaches_the_plan_and_relays_apply():
+async def test_commander_attaches_the_plan_and_asks_for_approval():
     from tests.test_agents_a2a import LOGS_URL, METRICS_URL, logs_app, metrics_app
 
     kube = FakeKube.shop()
@@ -209,13 +199,17 @@ async def test_commander_attaches_the_plan_and_relays_apply():
         card = await discover(http, "http://commander:8201")
         reply = await call_agent(http, card, {"incident_id": "inc-5", "alert": "errors"}, 20)
         rep = RootCauseReport.model_validate(reply.data)
-        assert rep.action_plan.status == "proposed" and rep.action_plan.tool == "rollback_deployment"
-        assert rep.stats.llm_calls == 2 + 2 + 3 + 1  # commander, metrics, logs, remediation
-        assert {a.agent for a in rep.stats.agents} == {"metrics-agent", "logs-agent", "remediation-agent"}
-        assert "Proposed change (dry-run only, NOT applied)" in reply.markdown and writes(kube) == []
-
-        applied = await call_agent(http, card, {"apply": rep.action_plan.model_dump(mode="json")}, 20)
-    assert ApplyResult.model_validate(applied.data).applied and len(writes(kube)) == 1
+        assert not [s for s in card.skills if "apply" in s.id]
+        with pytest.raises(AgentError):  # the Phase 3 relay is gone
+            await call_agent(http, card, {"apply": rep.action_plan.model_dump(mode="json")}, 20)
+    plan = rep.action_plan
+    assert plan.status == "proposed" and plan.tool == "rollback_deployment"
+    assert plan.confirm_token is None  # only the gateway keeps it
+    assert plan.approval.status == "not_requested"  # no gateway in this test
+    assert rep.stats.llm_calls == 2 + 2 + 3 + 1  # commander, metrics, logs, remediation
+    assert {a.agent for a in rep.stats.agents} == {"metrics-agent", "logs-agent", "remediation-agent"}
+    assert "Proposed change (dry-run only, NOT applied)" in reply.markdown and "not requested" in reply.markdown
+    assert writes(kube) == []
 
 
 async def test_commander_skips_remediation_when_no_action_is_recommended():

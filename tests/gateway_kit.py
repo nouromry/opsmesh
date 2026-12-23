@@ -26,14 +26,8 @@ from tests.fake_kube import NOW, FakeKube
 from tests.test_mcp_servers import FakeProm
 
 GATEWAY = "http://gateway:8300"
-ROUTE_TOOLS = {
-    "metrics": ["list_services", "get_active_alerts", "get_service_health", "compare_services", "query_promql"],
-    "logs": ["search_logs", "error_summary", "errors_across_services"],
-    "k8s-read": ["list_pods", "get_events", "describe_deployment", "get_rollout_history", "get_deploy_history",
-                 "get_pod_logs"],
-    "k8s": ["list_pods", "get_events", "describe_deployment", "get_rollout_history", "get_deploy_history",
-            "get_pod_logs", "restart_deployment", "rollback_deployment", "scale_deployment", "patch_resources"],
-}
+PINS = Path(__file__).resolve().parents[1] / "gateway" / "pins.json"
+ROUTE_TOOLS = {route: sorted(tools) for route, tools in PinStore.load(PINS).route_tools().items()}
 
 
 def make_keys(root: Path) -> GatewayKeys:
@@ -41,8 +35,8 @@ def make_keys(root: Path) -> GatewayKeys:
     return GatewayKeys.load(root / "gateway")
 
 
-def plain_pins() -> PinStore:
-    return PinStore({route: {"hash": "", "tools": {t: "" for t in tools}} for route, tools in ROUTE_TOOLS.items()})
+def real_pins(data_dir: Path | None = None) -> PinStore:
+    return PinStore.load(PINS, data_dir)
 
 
 class StubPolicy:
@@ -112,7 +106,8 @@ def make_gateway(tmp: Path, keys: GatewayKeys, policy, router: HostRouter | None
     settings = Settings(mode=mode, key_dir=tmp, data_dir=tmp / "data", policy_dir=tmp / "no-policies",
                         public_urls=[GATEWAY, "http://localhost:8300"], kill_switch_file=kill_file)
     kwargs = {"clock": clock} if clock else {}
-    return Gateway(settings, keys, policy, router, pins=pins or plain_pins(), log_stream=io.StringIO(), **kwargs)
+    return Gateway(settings, keys, policy, router, pins=pins or real_pins(settings.data_dir), log_stream=io.StringIO(),
+                   **kwargs)
 
 
 def client(gateway: Gateway) -> httpx.AsyncClient:

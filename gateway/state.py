@@ -2,19 +2,16 @@
 
 `observe()` is the only way counters change, and it reads nothing but decision log records. The
 live gateway feeds it each record it writes; a restarted gateway feeds it the last 24 hours of the
-log. Both therefore end up with the same numbers, and a crash resets nothing.
+log (Gateway.__init__). Both therefore end up with the same numbers, and a crash resets nothing.
 """
 
 from __future__ import annotations
 
-import logging
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from gateway.decisions import DecisionLog, parse_time
-
-log = logging.getLogger("opsmesh.gateway")
+from gateway.decisions import parse_time
 
 KILL_MODES = ("off", "read-only", "stop")  # least to most restrictive
 REPLAY_WINDOW_S = 24 * 3600
@@ -82,11 +79,3 @@ class Counters:
             "applied_writes_incident": self.applied_writes[incident],
             "seconds_since_deployment_write": None if last is None else round(now - last, 1),
         }
-
-    def replay(self, decisions: DecisionLog, now: float, kill: KillSwitch | None = None) -> int:
-        n = 0
-        for record in decisions.replay(now - REPLAY_WINDOW_S):
-            self.observe(record, kill)
-            n += 1
-        log.info("rebuilt counters from %d decision log records", n)
-        return n

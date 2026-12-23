@@ -37,10 +37,11 @@ from gateway.config import Settings, policy_version
 from gateway.decisions import DecisionLog, now_iso
 from gateway.issuer import Issuer
 from gateway.keys import GatewayKeys
-from gateway.pins import PinStore
+from gateway.pins import PinStore, diff, pin_of
 from gateway.policy import Decision, Policy
 from gateway.registry import A2A_UPSTREAMS, HUMAN_A2A_PEERS, MCP_UPSTREAMS, scopes_for, upstream
-from gateway.state import KILL_MODES, Counters, KillSwitch
+from gateway.screen import screen_tools
+from gateway.state import KILL_MODES, REPLAY_WINDOW_S, Counters, KillSwitch
 from gateway.tokens import AuthError, Authenticator, Principal
 
 log = logging.getLogger("opsmesh.gateway")
@@ -176,7 +177,12 @@ class Gateway:
         self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream)
         self.kill = KillSwitch(settings.kill_switch_file)
         self.counters = Counters()
-        self.counters.replay(self.log, clock(), self.kill)
+        replayed = 0
+        for record in self.log.replay(clock() - REPLAY_WINDOW_S):  # a restart forgets nothing that counts
+            self.counters.observe(record, self.kill)
+            self.pins.observe(record)
+            replayed += 1
+        log.info("rebuilt counters, kill switch and pin blocks from %d decision log records", replayed)
         self.http = httpx.AsyncClient(transport=upstream_transport, timeout=settings.mcp_timeout_s)
         self.cards: dict[str, float] = {}  # agent -> when its card last verified
 
@@ -225,6 +231,11 @@ class Gateway:
             raise Rejected(403, "kill switch is on (stop): everything is denied", -32003)
         if mode == "read-only" and call.tool in K8S_WRITE_TOOLS:
             raise Rejected(403, "kill switch is on (read-only): writes are denied", -32003)
+        if call.protocol == "mcp" and call.method in ("tools/list", "tools/call"):
+            route = call.route.removeprefix("/mcp/")
+            if route in self.pins.blocked:
+                raise Rejected(403, f"the tools of {call.route} changed since they were pinned; blocked until a "
+                                    "human re-pins them (scripts/repin_tools.py)", -32003)
         who = call.principal
         if who is None:
             return
@@ -356,13 +367,48 @@ class Gateway:
             self.record(call, decision, forwarded=True, status=502, decision_ms=decision_ms,
                         upstream_error="not a JSON response")
             return _jsonrpc_error(call.request_id, 502, -32603, "the MCP server did not answer with JSON")
-        content, extra = await self.after_mcp(call, r)
-        self.record(call, decision, forwarded=True, status=r.status_code, decision_ms=decision_ms, **extra)
-        return Response(content, status_code=r.status_code, media_type="application/json")
+        status, content, extra = await self.after_mcp(call, r)
+        self.record(call, decision, forwarded=True, status=status, decision_ms=decision_ms, **extra)
+        return Response(content, status_code=status, media_type="application/json")
 
-    async def after_mcp(self, call: Call, r: httpx.Response) -> tuple[bytes, dict[str, Any]]:
-        """Inspects or rewrites an MCP answer before the agent sees it (pins, approvals: later steps)."""
-        return r.content, {}
+    async def after_mcp(self, call: Call, r: httpx.Response) -> tuple[int, bytes, dict[str, Any]]:
+        """Inspects or rewrites an MCP answer before the agent sees it."""
+        if call.method == "tools/list" and r.status_code == 200:
+            return self.after_tools_list(call, r)
+        return r.status_code, r.content, {}
+
+    def after_tools_list(self, call: Call, r: httpx.Response) -> tuple[int, bytes, dict[str, Any]]:
+        """Pin check (rug pull), then description screen (tool poisoning), then only the caller's tools."""
+        route = call.route.removeprefix("/mcp/")
+        try:
+            data = r.json()
+            tools = data["result"]["tools"]
+            if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+                raise TypeError("tools is not a list of objects")
+        except (ValueError, KeyError, TypeError):
+            return 502, json.dumps({"jsonrpc": "2.0", "id": call.request_id, "error": {
+                "code": -32603, "message": "the MCP server's tool list is malformed"}}).encode(), {}
+        change = self.pins.check(route, tools)
+        if change is not None:
+            reason = (f"ALERT: the tools of {call.route} changed since they were pinned "
+                      f"(added {change['added']}, removed {change['removed']}, changed {change['changed']}); "
+                      "blocked until a human re-pins them")
+            log.error(reason)
+            self.record(Call("mcp", call.route, method="tools/list", principal=call.principal, incident=call.incident),
+                        Decision.deny(reason, risk="high"), forwarded=False, status=403, event="pin",
+                        pin_status="blocked", pin_change=change, alert="tool definitions changed")
+            if self.s.mode == "enforce":
+                return 403, json.dumps({"jsonrpc": "2.0", "id": call.request_id, "error": {
+                    "code": -32003, "message": f"Denied by the OpsMesh gateway: {reason}"}}).encode(), {}
+        screened, flagged = screen_tools(tools)
+        who = call.principal
+        visible = [t for t in screened if who is not None and who.has_scope(f"mcp:{route}:{t.get('name')}")]
+        data["result"]["tools"] = visible
+        extra: dict[str, Any] = {"tools_hidden": len(tools) - len(visible)}
+        if flagged:
+            extra["screened"] = flagged
+            log.warning("removed instruction-like text from %s on %s", flagged, call.route)
+        return 200, json.dumps(data, separators=(",", ":")).encode(), extra
 
     def denial(self, call: Call, decision: Decision) -> Response:
         text = f"Denied by the OpsMesh gateway: {'; '.join(decision.reasons) or 'no rule allows this'}"
@@ -527,6 +573,66 @@ class Gateway:
         log.warning("kill switch set to %s by %s", mode, call.principal.name)
         return JSONResponse({"mode": self.kill.mode(), "api": self.kill.api_mode})
 
+    async def fetch_tools(self, route: str) -> list[dict[str, Any]]:
+        """The gateway's own tools/list call, for re-pinning (no agent involved)."""
+        target = upstream(MCP_UPSTREAMS, route)
+        body = {"jsonrpc": "2.0", "id": "repin", "method": "tools/list", "params": {"_meta": {
+            PROTOCOL_VERSION_META: MCP_PROTOCOL_VERSION, "io.modelcontextprotocol/clientCapabilities": {}}}}
+        r = await self.http.post(target, json=body, headers={
+            "accept": "application/json, text/event-stream", "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+            "mcp-method": "tools/list", "x-opsmesh-caller": "gateway"})
+        r.raise_for_status()
+        return r.json()["result"]["tools"]
+
+    async def pins_view(self, request: Request) -> Response:
+        """GET /pins: for each route, the pin, whether it is blocked, and what the server lists right now."""
+        call = Call("admin", "/pins", method="GET")
+        try:
+            self.human(request, "repin", call)
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="admin")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        out = {}
+        for route in MCP_UPSTREAMS:
+            pinned = self.pins.servers.get(route, {})
+            entry: dict[str, Any] = {"pinned": pinned.get("hash"), "blocked": route in self.pins.blocked}
+            try:
+                tools = await self.fetch_tools(route)
+                live = pin_of(tools)
+                entry |= {"live": live["hash"], **diff(pinned, live),
+                          "definitions": {t.get("name"): t for t in tools}}
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+                entry["error"] = f"could not list tools ({type(e).__name__})"
+            out[route] = entry
+        return JSONResponse({"routes": out})
+
+    async def repin(self, request: Request) -> Response:
+        """POST /pins/{route} {"hash": <live hash the human reviewed>}: pin it and unblock the route."""
+        route = request.path_params["route"]
+        call = Call("admin", f"/mcp/{route}", method="repin")
+        try:
+            self.human(request, "repin", call)
+            if route not in MCP_UPSTREAMS:
+                raise Rejected(404, f"unknown MCP route /mcp/{route}")
+            payload = json.loads(await self.body(request) or b"{}")
+            expected = payload.get("hash") if isinstance(payload, dict) else None
+            if not isinstance(expected, str):
+                raise Rejected(400, "send the live hash you reviewed: {\"hash\": \"sha256:...\"}")
+            try:
+                pin = self.pins.approve(route, await self.fetch_tools(route), expected)
+            except ValueError as e:
+                raise Rejected(409, str(e)) from e
+            except httpx.HTTPError as e:
+                raise Rejected(502, f"/mcp/{route} is not reachable ({type(e).__name__})") from e
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="pin")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        self.route_tools = self.pins.route_tools()
+        self.record(call, Decision("allow", [f"tools of /mcp/{route} re-pinned by {call.principal.name}"], "high"),
+                    forwarded=False, status=200, event="pin", pin_status="repinned", pin_hash=pin["hash"],
+                    approved_by=call.principal.name)
+        return JSONResponse({"route": route, "pinned": pin["hash"], "tools": sorted(pin["tools"])})
+
     async def decisions(self, request: Request) -> Response:
         call = Call("admin", "/decisions", method="GET")
         try:
@@ -558,6 +664,8 @@ class Gateway:
             Route("/a2a/{agent}", self.a2a, methods=["POST"]),
             Route("/kill-switch", self.kill_switch, methods=["GET", "POST"]),
             Route("/decisions", self.decisions, methods=["GET"]),
+            Route("/pins", self.pins_view, methods=["GET"]),
+            Route("/pins/{route}", self.repin, methods=["POST"]),
         ]
 
     def app(self) -> Starlette:

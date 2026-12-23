@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "servers": {
+    "k8s": {
+      "hash": "sha256:c608927af5e88adf5763ae0f096414d1538877fdda43d709620718a710e7e7ad",
+      "tools": {
+        "describe_deployment": "sha256:bc14a7c1f3fb14be1707a46a3ec470de83e0d15d97aff738bd2ef75bb05b1a26",
+        "get_deploy_history": "sha256:0cb5eb5c2f54dabb800ad064ce0dfe29b0678eacf8d5d46df6e46e2919687c3a",
+        "get_events": "sha256:c288f10a4ace6841aed5dc5d2ffc400645b61187feec2d21b18bdefca01f56af",
+        "get_pod_logs": "sha256:7ae0998e3578008064ea0528a667992944588438ec3cd85c96c1d7b8858d365a",
+        "get_rollout_history": "sha256:61ac94ba3551b1e4667c84c9473c302bf1253667ca8c41e717134bc574861c6f",
+        "list_pods": "sha256:fcbdf8944d3d9bda26c373376cc3f3f8731328609f87d2d1dff9f2c55bc7c764",
+        "patch_resources": "sha256:545bd038a037166aa557e1d9126ee182c871e0d617a50d586b166fbdbaaf7359",
+        "restart_deployment": "sha256:6c3c7f50e34178c2d089079509edb402a9da497cce3c997865b50d63deb289e9",
+        "rollback_deployment": "sha256:0220302c25516911fd81e77cdbf9051eef251d673c84d9fbaf73f1caf0fc1362",
+        "scale_deployment": "sha256:7dbb1cd6b80032c0de6fe23dfadb60792d9e80c0e07cd29be8679d04016707eb"
+      }
+    },
+    "k8s-read": {
+      "hash": "sha256:870fc08049cfc70a19ae8f3d888caf07aacc0a87b43b8383316fb24d95f93d86",
+      "tools": {
+        "describe_deployment": "sha256:bc14a7c1f3fb14be1707a46a3ec470de83e0d15d97aff738bd2ef75bb05b1a26",
+        "get_deploy_history": "sha256:0cb5eb5c2f54dabb800ad064ce0dfe29b0678eacf8d5d46df6e46e2919687c3a",
+        "get_events": "sha256:c288f10a4ace6841aed5dc5d2ffc400645b61187feec2d21b18bdefca01f56af",
+        "get_pod_logs": "sha256:7ae0998e3578008064ea0528a667992944588438ec3cd85c96c1d7b8858d365a",
+        "get_rollout_history": "sha256:61ac94ba3551b1e4667c84c9473c302bf1253667ca8c41e717134bc574861c6f",
+        "list_pods": "sha256:fcbdf8944d3d9bda26c373376cc3f3f8731328609f87d2d1dff9f2c55bc7c764"
+      }
+    },
+    "logs": {
+      "hash": "sha256:155de93e9b3c3809fd2e7dbc3ca075abb6d054fef676b016541e2db07fb12c9b",
+      "tools": {
+        "error_summary": "sha256:79a2151a94cf213b746a74d004017ab462c629b13f05c073cd992e0f3bb7f966",
+        "errors_across_services": "sha256:e0b5ce337232de5c0cd0ab237aa53b354b51ea666dc4fb530787d8d469f1fce0",
+        "search_logs": "sha256:9edb0fea8f548608f0a8505095a3f40cb4f48229aa960db591189459534f0baa"
+      }
+    },
+    "metrics": {
+      "hash": "sha256:b0be0cb52c4b17f1d9c6d7a1875ea551e4f03530a388d802185f59f0d383a440",
+      "tools": {
+        "compare_services": "sha256:3b396ac8319cdbc16d9ad0437828e282c0baf444a3cde0df2a21d435138417f4",
+        "get_active_alerts": "sha256:f79510c3a5926dc996acf1b084055a27f003252d23cf224d8e353407f92dc7f1",
+        "get_service_health": "sha256:c664ce27575f9f180d0f90c7f8e825cfcc6a7e282aa55546c9de62ef193b01ab",
+        "list_services": "sha256:12d7c6fa565ed72c9112d60aeb75fda1da6e88bf1534e201b2f38a4012f0f784",
+        "query_promql": "sha256:a270ef97657ab132a7c3adb36910c0ef5b9b61051e702cde605b1317feef58b2"
+      }
+    }
+  }
+}

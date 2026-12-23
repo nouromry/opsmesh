@@ -228,6 +228,28 @@ async def test_token_source_caches_and_refreshes(keydir, keys):
     assert await src.token() != first and len(calls) == 2
 
 
+async def test_token_endpoint_works_without_python_multipart(keydir, keys, monkeypatch):
+    """The gateway image has no python-multipart, so request.form() would crash (it did, live)."""
+    import starlette.requests
+
+    monkeypatch.setattr(starlette.requests, "parse_options_header", None)  # how starlette sees it missing
+    src = TokenSource("logs-agent", agent_key(keydir, "logs-agent"), f"{GATEWAY}/token",
+                      httpx.ASGITransport(app=token_app(keys, [])))
+    assert await src.token()
+
+
+@pytest.mark.parametrize("body, content_type, status", [
+    ("grant_type=client_credentials&grant_type=password", "application/x-www-form-urlencoded", 400),  # repeated
+    ('{"grant_type": "client_credentials"}', "application/json", 400),
+    ("grant_type=client_credentials&client_assertion=" + "a" * 9000, "application/x-www-form-urlencoded", 413),
+    ("grant_type=password", "application/x-www-form-urlencoded", 400),
+])
+async def test_token_endpoint_rejects_odd_requests(keys, body, content_type, status):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=token_app(keys, [])), base_url=GATEWAY) as http:
+        r = await http.post("/token", content=body, headers={"content-type": content_type})
+    assert r.status_code == status and "access_token" not in r.text
+
+
 async def test_auth_hook_headers(keydir, keys):
     plain = AuthHook("metrics-agent")
     assert await plain.headers("inc-1") == {INCIDENT_HEADER: "inc-1"}

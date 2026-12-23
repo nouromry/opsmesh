@@ -110,7 +110,7 @@ spec:
             httpGet: {path: /health, port: remediation}
           resources:
             requests: {cpu: 20m, memory: 160Mi}
-            limits: {memory: 320Mi}
+            limits: {memory: 384Mi}   # measured: ~315 MiB once LiteLLM is loaded
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}

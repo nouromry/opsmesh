@@ -309,8 +309,9 @@ def _approval_line(plan: ActionPlan) -> str:
     if a is None:
         return f"**Expires:** {plan.expires_at}. No approval was requested."
     if a.status == "pending":
-        return (f"**Approval:** pending as `{_md(a.approval_id or '')}` until {a.expires_at}. A human approves or denies it "
-                f"with `python scripts/approve.py approve {_md(a.approval_id or '')}`.")
+        return (f"**Approval:** pending as `{_md(a.approval_id or '')}` until {a.expires_at}, risk {a.risk} by the "
+                f"gateway's policy (which decides). A human approves or denies it with "
+                f"`python scripts/approve.py approve {_md(a.approval_id or '')}`.")
     if a.status == "applied":
         return f"**Approval:** none. {_md(a.message)}"
     return f"**Approval:** not requested. {_md(a.message)}"

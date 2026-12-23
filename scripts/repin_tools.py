@@ -66,7 +66,12 @@ def pins_from_code() -> PinStore:
 
 def show(route: str, change: dict) -> None:
     parts = [f"{k}: {', '.join(v)}" for k in ("added", "removed", "changed") if (v := change.get(k))]
-    print(f"  {route}: {'; '.join(parts) or 'same tools, other list hash'}")
+    if parts:
+        print(f"  {route}: {'; '.join(parts)}")
+    elif change.get("pinned") and change.get("pinned") == change.get("live"):
+        print(f"  {route}: matches the pin; re-pinning only lifts the block (e.g. one replayed from the log)")
+    else:
+        print(f"  {route}: same tools, other list hash")
 
 
 def from_code(write: bool) -> int:

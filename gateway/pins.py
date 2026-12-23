@@ -14,6 +14,7 @@ Runtime re-pins (POST /pins/<route>, scripts/repin_tools.py --gateway) are kept 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,8 +29,21 @@ def _digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _normalized(value: Any, key: str | None = None) -> Any:
+    """Descriptions are compared without their indentation. Python 3.13 strips docstring indents at
+    compile time and 3.12 does not, so the same server code lists different whitespace on each
+    (found live: pins made on 3.13 blocked every server running 3.12). Words still count."""
+    if key == "description" and isinstance(value, str):
+        return inspect.cleandoc(value)
+    if isinstance(value, dict):
+        return {k: _normalized(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalized(v) for v in value]
+    return value
+
+
 def tool_hash(tool: dict[str, Any]) -> str:
-    return _digest({k: tool[k] for k in PINNED_FIELDS if k in tool})
+    return _digest(_normalized({k: tool[k] for k in PINNED_FIELDS if k in tool}))
 
 
 def pin_of(tools: list[dict[str, Any]]) -> dict[str, Any]:

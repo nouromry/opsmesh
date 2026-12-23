@@ -16,6 +16,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable
+from urllib.parse import parse_qs
 
 import jwt
 from starlette.requests import Request
@@ -78,7 +79,17 @@ class Issuer:
 
     async def handle(self, request: Request) -> tuple[str | None, JSONResponse]:
         """The /token endpoint. Returns (agent or None, response) so the caller can log the decision."""
-        form = await request.form()
+        # Parsed here rather than with request.form(), which needs python-multipart: the gateway image
+        # does not have it, and a token request is small, urlencoded and nothing else (RFC 6749).
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+            return None, JSONResponse({"error": "invalid_request"}, status_code=400)
+        raw = await request.body()
+        if len(raw) > 8192:
+            return None, JSONResponse({"error": "invalid_request"}, status_code=413)
+        pairs = parse_qs(raw.decode("utf-8", "replace"), strict_parsing=False)
+        if any(len(v) > 1 for v in pairs.values()):  # a repeated field is ambiguous (RFC 6749 3.2)
+            return None, JSONResponse({"error": "invalid_request"}, status_code=400)
+        form = {k: v[0] for k, v in pairs.items()}
         if form.get("grant_type") != "client_credentials" or form.get("client_assertion_type") != CLIENT_ASSERTION_TYPE:
             return None, JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
         try:

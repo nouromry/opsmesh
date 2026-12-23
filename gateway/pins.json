@@ -28,21 +28,21 @@
       }
     },
     "logs": {
-      "hash": "sha256:155de93e9b3c3809fd2e7dbc3ca075abb6d054fef676b016541e2db07fb12c9b",
+      "hash": "sha256:cb3aab1bce46545ec8b4480e6c09e606f386333f012fcd9ca3e8c1bd8fc9dc04",
       "tools": {
-        "error_summary": "sha256:79a2151a94cf213b746a74d004017ab462c629b13f05c073cd992e0f3bb7f966",
+        "error_summary": "sha256:64ec2ec973a97ef6138304defe56e1286d1ab5380d3c655b5061b75258bd0b75",
         "errors_across_services": "sha256:e0b5ce337232de5c0cd0ab237aa53b354b51ea666dc4fb530787d8d469f1fce0",
-        "search_logs": "sha256:9edb0fea8f548608f0a8505095a3f40cb4f48229aa960db591189459534f0baa"
+        "search_logs": "sha256:ed1028cbd527609fa5167b7eef3b327cab4311058793b304837eb76b85ea4438"
       }
     },
     "metrics": {
-      "hash": "sha256:b0be0cb52c4b17f1d9c6d7a1875ea551e4f03530a388d802185f59f0d383a440",
+      "hash": "sha256:f51b223820191361dd0cd78013fedbaa19c2a3c7849b1e494de6effe0b0011f1",
       "tools": {
         "compare_services": "sha256:3b396ac8319cdbc16d9ad0437828e282c0baf444a3cde0df2a21d435138417f4",
         "get_active_alerts": "sha256:f79510c3a5926dc996acf1b084055a27f003252d23cf224d8e353407f92dc7f1",
-        "get_service_health": "sha256:c664ce27575f9f180d0f90c7f8e825cfcc6a7e282aa55546c9de62ef193b01ab",
+        "get_service_health": "sha256:651a2cd91045889046ff1b09a25b72c79df459fc42f2b515d3bedc5e964f211b",
         "list_services": "sha256:12d7c6fa565ed72c9112d60aeb75fda1da6e88bf1534e201b2f38a4012f0f784",
-        "query_promql": "sha256:a270ef97657ab132a7c3adb36910c0ef5b9b61051e702cde605b1317feef58b2"
+        "query_promql": "sha256:8e0594c3d2da520bbab2b7f35dd0c5591f508daca2de71837c9ec1b07a2e3819"
       }
     }
   }

@@ -16,6 +16,7 @@ from gateway.policy import OpaPolicy
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per upstream request is noise; decisions are logged
     settings = Settings.from_env()
     keys = GatewayKeys.load(settings.key_dir)
     pins = PinStore.load(settings.pins_file, settings.data_dir)

@@ -6,6 +6,7 @@
     python scripts/approve.py deny apr-1234abcd --reason "not during the sale"
     python scripts/approve.py kill-switch              # current mode
     python scripts/approve.py kill-switch read-only    # or stop, or off
+    python scripts/approve.py decisions --incident inc-20261223-101500-ab12   # the decision log, as JSON lines
 
 Signs every request with your own key (.keys/humans/$OPSMESH_HUMAN.pem, default operator).
 Approving sends the args_hash you were shown: if the pending request differs in any way from what
@@ -71,6 +72,14 @@ def run(args: argparse.Namespace, gw: Gateway, ask=input) -> int:
         items = data.get("approvals", [])
         print("\n\n".join(describe(a) for a in items) if items else "No pending approvals.")
         return 0
+    if args.command == "decisions":
+        path = "/decisions" + (f"?incident={args.incident}" if args.incident else "")
+        status, data = gw.request("GET", path)
+        if status != 200:
+            return fail(status, data)
+        for record in data.get("decisions", []):
+            print(json.dumps(record, separators=(",", ":")))
+        return 0
     if args.command == "kill-switch":
         status, data = gw.request("POST", "/kill-switch", {"mode": args.mode}) if args.mode else gw.request("GET", "/kill-switch")
         if status != 200:
@@ -128,6 +137,8 @@ def main() -> int:
             sp.add_argument("--yes", action="store_true", help="skip the typed confirmation")
         if name == "deny":
             sp.add_argument("--reason", default="denied by a human")
+    dec = sub.add_parser("decisions")
+    dec.add_argument("--incident")
     ks = sub.add_parser("kill-switch")
     ks.add_argument("mode", nargs="?", choices=["off", "read-only", "stop"])
     args = p.parse_args()

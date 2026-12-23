@@ -7,5 +7,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
+      - name: Install OPA (SHA256-checked)
+        run: |
+          BIN_DIR="$HOME/bin" ./scripts/get_opa.sh
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - name: Policy checks
+        run: |
+          opa check --strict policies/
+          opa fmt --fail --list policies/
+          opa test policies/ -v
+          opa test policies/ --coverage --threshold 100 > /dev/null
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - run: pytest -q   # includes the @opa tests: opa is on PATH now

@@ -1,0 +1,44 @@
+{
+  "governance": {
+    "namespaces": ["shop"],
+    "mcp_methods": ["server/discover", "tools/list", "tools/call"],
+    "routes": {
+      "metrics": {
+        "read": ["list_services", "get_active_alerts", "get_service_health", "compare_services", "query_promql"],
+        "write": {}
+      },
+      "logs": {
+        "read": ["search_logs", "error_summary", "errors_across_services"],
+        "write": {}
+      },
+      "k8s-read": {
+        "read": ["list_pods", "get_events", "describe_deployment", "get_rollout_history", "get_deploy_history", "get_pod_logs"],
+        "write": {}
+      },
+      "k8s": {
+        "read": ["list_pods", "get_events", "describe_deployment", "get_rollout_history", "get_deploy_history", "get_pod_logs"],
+        "write": {
+          "restart_deployment": {"risk": "medium"},
+          "scale_deployment": {"risk": "medium"},
+          "rollback_deployment": {"risk": "high"},
+          "patch_resources": {"risk": "high"}
+        }
+      }
+    },
+    "write_agents": ["remediation-agent"],
+    "budgets": {
+      "tool_calls_per_incident": {"metrics-agent": 12, "logs-agent": 12, "remediation-agent": 10},
+      "a2a_messages_per_incident": 12
+    },
+    "blast_radius": {
+      "applied_writes_per_incident": 1,
+      "deployment_cooldown_s": 600,
+      "max_scale_step": 2
+    },
+    "a2a": {
+      "methods": ["agent/card", "SendMessage", "GetTask"],
+      "counted_methods": ["SendMessage"],
+      "human_peers": ["incident-commander"]
+    }
+  }
+}

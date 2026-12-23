@@ -11,6 +11,8 @@ dependencies = [
     "httpx>=0.28.1",
     "uvicorn>=0.30",
     "kubernetes==37.0.3",  # k8s-mcp (Phase 3)
+    "pyjwt[crypto]>=2.10",  # agent and human tokens, signed Agent Cards (Phase 4)
+    "starlette>=0.46",
 ]
 
 [project.optional-dependencies]
@@ -18,11 +20,14 @@ dev = ["pytest>=8", "anyio>=4", "fastapi>=0.115", "prometheus_client>=0.21", "py
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["cluster: needs the k3d cluster from scripts/cluster_up.sh (skipped otherwise)"]
+markers = [
+    "cluster: needs the k3d cluster from scripts/cluster_up.sh (skipped otherwise)",
+    "opa: needs the opa binary (scripts/get_opa.sh; skipped otherwise)",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["mcp_servers*", "agents*"]
+include = ["mcp_servers*", "agents*", "gateway*"]

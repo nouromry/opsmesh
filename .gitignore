@@ -8,3 +8,4 @@ build/
 dist/
 .cluster-paused
 eval_results.json
+.keys/

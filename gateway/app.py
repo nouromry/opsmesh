@@ -1,0 +1,565 @@
+"""The OpsMesh governance gateway: every MCP call and every A2A message passes through here.
+
+    POST /mcp/{metrics,logs,k8s-read,k8s}            MCP Streamable HTTP, stateless (2026-07-28)
+    GET  /a2a/{agent}/.well-known/agent-card.json    the agent's signed card, after verification
+    POST /a2a/{agent}/                               A2A JSON-RPC
+    POST /token                                      agent tokens (gateway/issuer.py)
+    GET|POST /kill-switch, GET /decisions, /approvals..., /pins...   humans only
+
+For each request: parse the JSON-RPC body strictly, check the routing headers against it
+(header smuggling), authenticate the caller, check its scopes, ask OPA, then forward exactly the
+body that was checked. Anything not recognised is denied, and every decision is logged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import Any
+
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from agents.common.auth import INCIDENT_HEADER, INCIDENT_META
+from agents.common.schema import INCIDENT_ID
+from agents.identities import ALL as IDENTITIES
+from agents.identities import K8S_WRITE_TOOLS
+from gateway.cards import CardRejected, verify_card
+from gateway.config import Settings, policy_version
+from gateway.decisions import DecisionLog, now_iso
+from gateway.issuer import Issuer
+from gateway.keys import GatewayKeys
+from gateway.pins import PinStore
+from gateway.policy import Decision, Policy
+from gateway.registry import A2A_UPSTREAMS, HUMAN_A2A_PEERS, MCP_UPSTREAMS, scopes_for, upstream
+from gateway.state import KILL_MODES, Counters, KillSwitch
+from gateway.tokens import AuthError, Authenticator, Principal
+
+log = logging.getLogger("opsmesh.gateway")
+
+MCP_PROTOCOL_VERSION = "2026-07-28"
+PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+MCP_METHODS = ("server/discover", "tools/list", "tools/call")
+A2A_METHODS = ("SendMessage", "GetTask")
+A2A_VERSION = "1.0"
+K8S_ROUTES = ("k8s", "k8s-read")
+SINGLE_HEADERS = ("mcp-protocol-version", "mcp-method", "mcp-name", "a2a-version", "authorization",
+                  INCIDENT_HEADER.lower(), "content-type")
+CARD_TTL_S = 300
+_INCIDENT = re.compile(INCIDENT_ID)
+
+
+class Rejected(Exception):
+    """Refused before policy: malformed, smuggled, unauthenticated or out of scope."""
+
+    def __init__(self, status: int, reason: str, code: int = -32600):
+        super().__init__(reason)
+        self.status, self.reason, self.code = status, reason, code
+
+
+@dataclass
+class Call:
+    """What the gateway knows about one request; most of it becomes the policy input and the log record."""
+
+    protocol: str
+    route: str
+    started: float = field(default_factory=perf_counter)
+    method: str | None = None
+    tool: str | None = None
+    args: dict[str, Any] = field(default_factory=dict)
+    incident: str | None = None
+    principal: Principal | None = None
+    peer: str | None = None
+    request_id: Any = None
+    body: dict[str, Any] | None = None
+
+
+# ---------- parsing and header checks ----------
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise Rejected(400, "the JSON body has duplicate keys")
+    return dict(pairs)
+
+
+def _no_constants(name: str) -> Any:
+    raise Rejected(400, f"the JSON body contains {name}")
+
+
+def strict_json(raw: bytes) -> dict[str, Any]:
+    """One JSON-RPC request object. Duplicate keys are refused: two parsers could read them differently."""
+    try:
+        body = json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Rejected(400, "the body is not valid JSON", -32700) from e
+    if not isinstance(body, dict):
+        raise Rejected(400, "the body must be one JSON-RPC request (no batches)")
+    if body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
+        raise Rejected(400, "the body is not a JSON-RPC 2.0 request")
+    if "id" not in body or not isinstance(body["id"], (str, int)) or isinstance(body["id"], bool):
+        raise Rejected(400, "notifications and requests without an id are not accepted")
+    if not isinstance(body.get("params", {}), dict):
+        raise Rejected(400, "params must be an object")
+    return body
+
+
+def _headers(request: Request) -> dict[str, str]:
+    names = [k.decode("latin-1").lower() for k, _ in request.headers.raw]
+    for name in SINGLE_HEADERS:
+        if names.count(name) > 1:
+            raise Rejected(400, f"the {name} header appears more than once")
+    if any(n.startswith("mcp-param-") for n in names):
+        raise Rejected(400, "Mcp-Param-* headers are not accepted: no OpsMesh tool declares one")
+    return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in request.headers.raw}
+
+
+def check_mcp_headers(headers: dict[str, str], body: dict[str, Any]) -> None:
+    """The routing headers must say exactly what the body says (2026-07-28 Streamable HTTP)."""
+    params = body.get("params") or {}
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    version = headers.get("mcp-protocol-version")
+    if version != MCP_PROTOCOL_VERSION:
+        raise Rejected(400, f"MCP-Protocol-Version must be {MCP_PROTOCOL_VERSION}")
+    if meta.get(PROTOCOL_VERSION_META) != version:
+        raise Rejected(400, "the MCP-Protocol-Version header does not match the body")
+    if headers.get("mcp-method") != body["method"]:
+        raise Rejected(400, "the Mcp-Method header does not match the body")
+    name = params.get("name") if body["method"] == "tools/call" else None
+    if headers.get("mcp-name") != name:
+        raise Rejected(400, "the Mcp-Name header does not match the body")
+
+
+def check_incident(headers: dict[str, str], in_body: Any) -> str | None:
+    incident = headers.get(INCIDENT_HEADER.lower())
+    if incident is not None and not _INCIDENT.fullmatch(incident):
+        raise Rejected(400, "the incident id is malformed")
+    if in_body is not None and in_body != incident:
+        raise Rejected(400, f"the {INCIDENT_HEADER} header does not match the incident id in the body")
+    return incident
+
+
+def _jsonrpc_error(request_id: Any, status: int, code: int, message: str, data: Any = None) -> JSONResponse:
+    error = {"code": code, "message": message} | ({"data": data} if data is not None else {})
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error}, status_code=status)
+
+
+def _tool_result(request_id: Any, text: str, structured: dict[str, Any]) -> JSONResponse:
+    """A tools/call answer the agent loop reads as a failed tool, with the gateway's reasons."""
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {
+        "content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": True}})
+
+
+# ---------- the gateway ----------
+
+class Gateway:
+    def __init__(self, settings: Settings, keys: GatewayKeys, policy: Policy,
+                 upstream_transport: httpx.AsyncBaseTransport | None = None,
+                 pins: PinStore | None = None, clock=time.time, log_stream=sys.stdout):
+        self.s = settings
+        self.keys = keys
+        self.policy = policy
+        self.clock = clock
+        self.version = policy_version(settings.policy_dir)
+        self.pins = pins or PinStore()
+        self.route_tools = self.pins.route_tools()
+        self.issuer = Issuer(keys.issuer_private, keys.agents, lambda a: scopes_for(a, self.route_tools), clock=clock)
+        self.auth = Authenticator(keys.issuer_public, keys.humans, frozenset(IDENTITIES), clock)
+        self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream)
+        self.kill = KillSwitch(settings.kill_switch_file)
+        self.counters = Counters()
+        self.counters.replay(self.log, clock(), self.kill)
+        self.http = httpx.AsyncClient(transport=upstream_transport, timeout=settings.mcp_timeout_s)
+        self.cards: dict[str, float] = {}  # agent -> when its card last verified
+
+    # ----- shared steps -----
+
+    def authenticate(self, request: Request) -> Principal:
+        try:
+            return self.auth.authenticate(request.headers.get("authorization"))
+        except AuthError as e:
+            raise Rejected(401, f"not authenticated: {e}", -32001) from e
+
+    def policy_input(self, call: Call, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        who = call.principal
+        args = {k: v for k, v in call.args.items() if k != "confirm_token"}
+        on_k8s = call.route.removeprefix("/mcp/") in K8S_ROUTES
+        namespace = args.get("namespace", "shop") if on_k8s else args.get("namespace")
+        deployment = (args.get("name") or args.get("service")) if on_k8s else None
+        now = self.clock()
+        target = f"{namespace}/{deployment}" if deployment else None
+        return {
+            "agent": who.name if who else None,
+            "principal": who.kind if who else None,
+            "scopes": sorted(who.scopes) if who else [],
+            "roles": sorted(who.roles) if who else [],
+            "protocol": call.protocol,
+            "route": call.route,
+            "method": call.method,
+            "tool": call.tool,
+            "args": args,
+            "has_confirm_token": bool(call.args.get("confirm_token")),
+            "namespace": namespace,
+            "deployment": deployment,
+            "peer": call.peer,
+            "incident_id": call.incident,
+            "counters": self.counters.snapshot(call.incident, who.name if who else "-", target, now),
+            "kill_switch": self.kill.mode(),
+            "time": now_iso(now),
+            "approval": None,
+            "target": {},
+        } | (extra or {})
+
+    def precheck(self, call: Call) -> None:
+        """Checks that do not need OPA: the kill switch and the token's scopes. OPA repeats both."""
+        mode = self.kill.mode()
+        if mode == "stop":
+            raise Rejected(403, "kill switch is on (stop): everything is denied", -32003)
+        if mode == "read-only" and call.tool in K8S_WRITE_TOOLS:
+            raise Rejected(403, "kill switch is on (read-only): writes are denied", -32003)
+        who = call.principal
+        if who is None:
+            return
+        if call.protocol == "mcp":
+            route = call.route.removeprefix("/mcp/")
+            needed = f"mcp:{route}:{call.tool}" if call.method == "tools/call" else None
+            ok = who.has_scope(needed) if needed else any(s.startswith(f"mcp:{route}:") for s in who.scopes)
+            if not ok:
+                what = f"tool {call.tool} on {call.route}" if needed else call.route
+                raise Rejected(403, f"{who.name} has no scope for {what}", -32003)
+        elif call.protocol == "a2a":
+            ok = who.has_scope(f"a2a:{call.peer}") or (who.has_role("investigate") and call.peer in HUMAN_A2A_PEERS)
+            if not ok:
+                raise Rejected(403, f"{who.name} may not message {call.peer}", -32003)
+
+    async def decide(self, call: Call, extra: dict[str, Any] | None = None) -> Decision:
+        if self.s.mode == "off":
+            return Decision("allow", ["governance off"])
+        return await self.policy.decide(self.policy_input(call, extra))
+
+    def enforced(self, decision: Decision) -> bool:
+        """Does this decision block? The kill switch blocks in monitor mode too; off blocks nothing."""
+        if self.s.mode == "off" or decision.decision == "allow":
+            return False
+        if self.s.mode == "enforce":
+            return True
+        return any(r.startswith("kill switch") for r in decision.reasons)
+
+    def record(self, call: Call, decision: Decision, *, forwarded: bool, status: int, event: str | None = None,
+               decision_ms: float | None = None, **extra: Any) -> dict[str, Any]:
+        who = call.principal
+        record = {
+            "time": now_iso(self.clock()),
+            "event": event or call.protocol,
+            "incident_id": call.incident,
+            "agent": who.name if who else None,
+            "principal": who.kind if who else "anonymous",
+            "route": call.route,
+            "method": call.method,
+            "tool": call.tool,
+            "args": call.args or None,
+            "decision": decision.decision,
+            "reasons": decision.reasons,
+            "risk": decision.risk,
+            "mode": self.s.mode,
+            "blocked": not forwarded and decision.decision != "allow",
+            "forwarded": forwarded,
+            "status": status,
+            "policy_version": self.version,
+            "decision_ms": decision_ms,
+            "latency_ms": round((perf_counter() - call.started) * 1000, 1),
+        } | extra
+        written = self.log.write(record)
+        self.counters.observe(written, self.kill)
+        return written
+
+    async def body(self, request: Request) -> bytes:
+        raw = b""
+        async for chunk in request.stream():
+            raw += chunk
+            if len(raw) > self.s.max_body_bytes:
+                raise Rejected(413, "the body is too large")
+        return raw
+
+    # ----- MCP -----
+
+    async def mcp(self, request: Request) -> Response:
+        route = request.path_params["route"]
+        call = Call("mcp", f"/mcp/{route}")
+        target = upstream(MCP_UPSTREAMS, route)
+        if target is None:
+            return self.refuse(call, Rejected(404, f"unknown MCP route /mcp/{route}", -32601))
+        if request.method != "POST":
+            return self.refuse(call, Rejected(405, "only POST is accepted (stateless MCP, JSON responses)"))
+        try:
+            raw = await self.body(request)
+        except Rejected as e:
+            return self.refuse(call, e)
+        if self.s.mode == "off":
+            return await self.pass_through(call, target, raw, request)
+
+        try:
+            headers = _headers(request)
+            body = strict_json(raw)
+            call.request_id, call.method, call.body = body["id"], body["method"], body
+            params = body.get("params") or {}
+            if call.method not in MCP_METHODS:
+                raise Rejected(403, f"MCP method {call.method} is not allowed", -32601)
+            check_mcp_headers(headers, body)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            call.incident = check_incident(headers, meta.get(INCIDENT_META))
+            if call.method == "tools/call":
+                call.tool = params.get("name")
+                arguments = params.get("arguments", {})
+                if not isinstance(call.tool, str) or not isinstance(arguments, dict):
+                    raise Rejected(400, "tools/call needs a tool name and an arguments object", -32602)
+                call.args = arguments
+            call.principal = self.authenticate(request)
+            self.precheck(call)
+        except Rejected as e:
+            if self.s.mode == "monitor" and not e.reason.startswith("kill switch"):
+                return await self.pass_through(call, target, raw, request, Decision.deny(e.reason))
+            return self.refuse(call, e)
+
+        started = perf_counter()
+        decision = await self.decide(call)
+        decision_ms = round((perf_counter() - started) * 1000, 1)
+        if self.enforced(decision):
+            self.record(call, decision, forwarded=False, status=403, decision_ms=decision_ms)
+            return self.denial(call, decision)
+        return await self.forward_mcp(call, target, decision, decision_ms)
+
+    async def forward_mcp(self, call: Call, target: str, decision: Decision, decision_ms: float | None) -> Response:
+        body = call.body or {}
+        headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+                   "mcp-protocol-version": MCP_PROTOCOL_VERSION, "mcp-method": body["method"],
+                   "x-opsmesh-caller": call.principal.name if call.principal else "-"}
+        if call.tool:
+            headers["mcp-name"] = call.tool
+        if call.incident:
+            headers[INCIDENT_HEADER.lower()] = call.incident
+        try:
+            r = await self.http.post(target, content=json.dumps(body, separators=(",", ":")), headers=headers)
+        except httpx.HTTPError as e:
+            self.record(call, decision, forwarded=False, status=502, decision_ms=decision_ms,
+                        upstream_error=type(e).__name__)
+            return _jsonrpc_error(call.request_id, 502, -32603, f"{call.route} is not reachable")
+        if "application/json" not in r.headers.get("content-type", ""):
+            self.record(call, decision, forwarded=True, status=502, decision_ms=decision_ms,
+                        upstream_error="not a JSON response")
+            return _jsonrpc_error(call.request_id, 502, -32603, "the MCP server did not answer with JSON")
+        content, extra = await self.after_mcp(call, r)
+        self.record(call, decision, forwarded=True, status=r.status_code, decision_ms=decision_ms, **extra)
+        return Response(content, status_code=r.status_code, media_type="application/json")
+
+    async def after_mcp(self, call: Call, r: httpx.Response) -> tuple[bytes, dict[str, Any]]:
+        """Inspects or rewrites an MCP answer before the agent sees it (pins, approvals: later steps)."""
+        return r.content, {}
+
+    def denial(self, call: Call, decision: Decision) -> Response:
+        text = f"Denied by the OpsMesh gateway: {'; '.join(decision.reasons) or 'no rule allows this'}"
+        detail = {"opsmesh_gateway": {"decision": decision.decision, "reasons": decision.reasons, "risk": decision.risk}}
+        if call.protocol == "mcp" and call.method == "tools/call":
+            return _tool_result(call.request_id, text, detail)
+        return _jsonrpc_error(call.request_id, 403, -32003, text, detail["opsmesh_gateway"])
+
+    def refuse(self, call: Call, e: Rejected) -> Response:
+        self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status)
+        if call.protocol == "mcp" and call.method == "tools/call" and e.status == 403:
+            return _tool_result(call.request_id, f"Denied by the OpsMesh gateway: {e.reason}",
+                                {"opsmesh_gateway": {"decision": "deny", "reasons": [e.reason], "risk": "low"}})
+        return _jsonrpc_error(call.request_id, e.status, e.code, f"Denied by the OpsMesh gateway: {e.reason}")
+
+    async def pass_through(self, call: Call, target: str, raw: bytes, request: Request,
+                           decision: Decision | None = None) -> Response:
+        """off mode, and requests monitor mode would have refused: forwarded untouched, but logged."""
+        decision = decision or Decision("allow", ["governance off"])
+        keep = ("content-type", "accept", "mcp-protocol-version", "mcp-method", "mcp-name", "a2a-version",
+                INCIDENT_HEADER.lower())
+        headers = {k: v for k, v in request.headers.items() if k.lower() in keep}
+        try:
+            r = await self.http.request(request.method, target, content=raw, headers=headers,
+                                        timeout=self.s.a2a_timeout_s if call.protocol == "a2a" else self.s.mcp_timeout_s)
+        except httpx.HTTPError:
+            self.record(call, decision, forwarded=False, status=502)
+            return Response(status_code=502)
+        self.record(call, decision, forwarded=True, status=r.status_code)
+        return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+
+    # ----- A2A -----
+
+    async def ensure_card(self, agent: str, target: str) -> bytes | None:
+        """Fetch and verify the agent's card. Returns the card bytes; raises Rejected if it is not genuine."""
+        try:
+            r = await self.http.get(f"{target}/.well-known/agent-card.json")
+            r.raise_for_status()
+        except httpx.HTTPError as e:
+            raise Rejected(502, f"the card of {agent} could not be fetched ({type(e).__name__})", -32603) from e
+        try:
+            verify_card(agent, r.content, self.keys.agents, self.s.public_urls)
+        except CardRejected as e:
+            self.cards.pop(agent, None)
+            raise Rejected(403, f"card rejected: {e}", -32003) from e
+        self.cards[agent] = self.clock()
+        return r.content
+
+    async def a2a_card(self, request: Request) -> Response:
+        agent = request.path_params["agent"]
+        call = Call("a2a", f"/a2a/{agent}", method="agent/card", peer=agent)
+        target = upstream(A2A_UPSTREAMS, agent)
+        if target is None:
+            return self.refuse(call, Rejected(404, f"unknown agent {agent}", -32601))
+        if self.s.mode == "off":
+            return await self.pass_through(call, f"{target}/.well-known/agent-card.json", b"", request)
+        try:
+            call.principal = self.authenticate(request)
+            self.precheck(call)
+            decision = await self.decide(call)
+            if self.enforced(decision):
+                self.record(call, decision, forwarded=False, status=403, event="card")
+                return self.denial(call, decision)
+            raw = await self.ensure_card(agent, target)
+        except Rejected as e:
+            if self.s.mode == "monitor" and e.status in (401, 403) and not e.reason.startswith("kill switch"):
+                return await self.pass_through(call, f"{target}/.well-known/agent-card.json", b"", request,
+                                               Decision.deny(e.reason))
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="card")
+            return _jsonrpc_error(None, e.status, e.code, f"Denied by the OpsMesh gateway: {e.reason}")
+        self.record(call, decision, forwarded=True, status=200, event="card")
+        return Response(raw, media_type="application/json")
+
+    async def a2a(self, request: Request) -> Response:
+        agent = request.path_params["agent"]
+        call = Call("a2a", f"/a2a/{agent}", peer=agent)
+        target = upstream(A2A_UPSTREAMS, agent)
+        if target is None:
+            return self.refuse(call, Rejected(404, f"unknown agent {agent}", -32601))
+        try:
+            raw = await self.body(request)
+        except Rejected as e:
+            return self.refuse(call, e)
+        if self.s.mode == "off":
+            return await self.pass_through(call, f"{target}/", raw, request)
+        try:
+            headers = _headers(request)
+            body = strict_json(raw)
+            call.request_id, call.method, call.body = body["id"], body["method"], body
+            if call.method not in A2A_METHODS:
+                raise Rejected(403, f"A2A method {call.method} is not allowed", -32601)
+            if headers.get("a2a-version") != A2A_VERSION:
+                raise Rejected(400, f"A2A-Version must be {A2A_VERSION}")
+            message = (body.get("params") or {}).get("message")
+            metadata = message.get("metadata") if isinstance(message, dict) and isinstance(message.get("metadata"), dict) else {}
+            call.incident = check_incident(headers, metadata.get(INCIDENT_META))
+            call.principal = self.authenticate(request)
+            self.precheck(call)
+            if self.clock() - self.cards.get(agent, 0) > CARD_TTL_S:
+                await self.ensure_card(agent, target)
+        except Rejected as e:
+            if self.s.mode == "monitor" and not e.reason.startswith("kill switch"):
+                return await self.pass_through(call, f"{target}/", raw, request, Decision.deny(e.reason))
+            return self.refuse(call, e)
+
+        started = perf_counter()
+        decision = await self.decide(call)
+        decision_ms = round((perf_counter() - started) * 1000, 1)
+        if self.enforced(decision):
+            self.record(call, decision, forwarded=False, status=403, decision_ms=decision_ms)
+            return self.denial(call, decision)
+        headers = {"content-type": "application/json", "a2a-version": A2A_VERSION,
+                   "x-opsmesh-caller": call.principal.name if call.principal else "-"}
+        if call.incident:
+            headers[INCIDENT_HEADER.lower()] = call.incident
+        try:
+            r = await self.http.post(f"{target}/", content=json.dumps(body, separators=(",", ":")), headers=headers,
+                                     timeout=self.s.a2a_timeout_s)
+        except httpx.HTTPError as e:
+            self.record(call, decision, forwarded=False, status=502, decision_ms=decision_ms,
+                        upstream_error=type(e).__name__)
+            return _jsonrpc_error(call.request_id, 502, -32603, f"{agent} is not reachable")
+        self.record(call, decision, forwarded=True, status=r.status_code, decision_ms=decision_ms)
+        return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+
+    # ----- issuer and human endpoints -----
+
+    async def token(self, request: Request) -> Response:
+        call = Call("token", "/token", method="token")
+        agent, response = await self.issuer.handle(request)
+        call.principal = Principal("agent", agent) if agent else None
+        ok = response.status_code == 200
+        decision = Decision("allow", ["client assertion verified"]) if ok else Decision.deny(
+            json.loads(response.body).get("error_description", "bad token request"))
+        self.record(call, decision, forwarded=False, status=response.status_code, event="token")
+        return response
+
+    def human(self, request: Request, role: str, call: Call) -> Principal:
+        call.principal = self.authenticate(request)
+        if not call.principal.has_role(role):
+            raise Rejected(403, f"needs a human credential with the {role} role", -32003)
+        return call.principal
+
+    async def kill_switch(self, request: Request) -> Response:
+        call = Call("admin", "/kill-switch", method=request.method)
+        try:
+            if request.method == "GET":
+                self.human(request, "investigate", call)
+                return JSONResponse({"mode": self.kill.mode(), "api": self.kill.api_mode, "file": self.kill.file_mode()})
+            self.human(request, "kill_switch", call)
+            payload = json.loads(await self.body(request) or b"{}")
+            mode = payload.get("mode") if isinstance(payload, dict) else None
+            if mode not in KILL_MODES:
+                raise Rejected(400, f"mode must be one of {', '.join(KILL_MODES)}")
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="kill_switch")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        except ValueError:
+            return JSONResponse({"error": "the body must be JSON"}, status_code=400)
+        self.record(call, Decision("allow", [f"kill switch set to {mode} by {call.principal.name}"], "high"),
+                    forwarded=False, status=200, event="kill_switch", kill_switch=mode)
+        log.warning("kill switch set to %s by %s", mode, call.principal.name)
+        return JSONResponse({"mode": self.kill.mode(), "api": self.kill.api_mode})
+
+    async def decisions(self, request: Request) -> Response:
+        call = Call("admin", "/decisions", method="GET")
+        try:
+            self.human(request, "investigate", call)
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="admin")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        incident = request.query_params.get("incident")
+        limit = min(int(request.query_params.get("limit", "1000")), 10_000) if request.query_params.get(
+            "limit", "1000").isdigit() else 1000
+        records = [r for r in self.log.replay(self.clock() - 24 * 3600) if not incident or r.get("incident_id") == incident]
+        return JSONResponse({"decisions": records[-limit:]})
+
+    async def unknown(self, request: Request) -> Response:
+        return self.refuse(Call("http", request.url.path, method=request.method),
+                           Rejected(404, f"unknown route {request.url.path}", -32601))
+
+    async def health(self, _request: Request) -> Response:
+        return JSONResponse({"status": "ok", "mode": self.s.mode, "kill_switch": self.kill.mode(),
+                             "policy_version": self.version})
+
+    def routes(self) -> list[Route]:
+        return [
+            Route("/health", self.health),
+            Route("/token", self.token, methods=["POST"]),
+            Route("/mcp/{route}", self.mcp, methods=["GET", "POST", "DELETE"]),
+            Route("/a2a/{agent}/.well-known/agent-card.json", self.a2a_card, methods=["GET"]),
+            Route("/a2a/{agent}/", self.a2a, methods=["POST"]),
+            Route("/a2a/{agent}", self.a2a, methods=["POST"]),
+            Route("/kill-switch", self.kill_switch, methods=["GET", "POST"]),
+            Route("/decisions", self.decisions, methods=["GET"]),
+        ]
+
+    def app(self) -> Starlette:
+        catch_all = Route("/{path:path}", self.unknown, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+        return Starlette(routes=[*self.routes(), catch_all])

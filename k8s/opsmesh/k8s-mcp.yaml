@@ -21,7 +21,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
       containers:
         - name: k8s-mcp
-          image: opsmesh/mcp:0.3.0
+          image: opsmesh/mcp:0.4.0
           imagePullPolicy: IfNotPresent
           command: [python, -m, mcp_servers.k8s.server]
           env:
@@ -46,20 +46,3 @@ spec:
   ports:
     - {name: read, port: 8103, targetPort: read}
     - {name: write, port: 8104, targetPort: write}
----
-# Only agent pods reach k8s-mcp, and only pods labelled k8s-write reach the write port. While the
-# four agents share one pod, that pod has both labels; split them and only remediation keeps k8s-write.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: k8s-mcp
-spec:
-  podSelector: {matchLabels: {app: k8s-mcp}}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector: {matchLabels: {opsmesh.io/agent: "true"}}
-      ports: [{port: 8103}]
-    - from:
-        - podSelector: {matchLabels: {opsmesh.io/k8s-write: "true"}}
-      ports: [{port: 8104}]

@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).parents[1]
 K8S = ROOT / "k8s"
-MEMORY_BUDGET_MI = 2600  # sum of all memory limits; the machine this targets has ~4 GB free
+MEMORY_BUDGET_MI = 2900  # sum of all memory limits (real use is about 1.9 GB); the target machine has ~4 GB free
 
 
 def objects():
@@ -103,31 +103,111 @@ def test_every_role_grants_access_in_shop_only():
     assert {o["metadata"]["namespace"] for _, o in roles} == {"shop"}
 
 
-def test_write_port_is_fenced_by_a_network_policy():
-    (policy,) = [o for _, o in objects() if o["kind"] == "NetworkPolicy" and o["metadata"]["name"] == "k8s-mcp"]
-    rules = {r["ports"][0]["port"]: r["from"][0]["podSelector"]["matchLabels"] for r in policy["spec"]["ingress"]}
-    assert rules == {8103: {"opsmesh.io/agent": "true"}, 8104: {"opsmesh.io/k8s-write": "true"}}
+def deployment(name):
+    (d,) = [o for _, o in objects() if o["kind"] == "Deployment" and o["metadata"]["name"] == name]
+    return d
 
 
-def test_agents_pod_reaches_both_k8s_mcp_ports_but_not_the_kubernetes_api():
-    (agents,) = [o for _, o in objects() if o["kind"] == "Deployment" and o["metadata"]["name"] == "agents"]
-    pod = agents["spec"]["template"]
-    assert {"opsmesh.io/agent": "true", "opsmesh.io/k8s-write": "true"}.items() <= pod["metadata"]["labels"].items()
-    assert pod["spec"]["automountServiceAccountToken"] is False
-    env = {e["name"]: e.get("value") for e in pod["spec"]["containers"][0]["env"]}
-    assert env["K8S_MCP_READ_URL"].endswith(":8103/mcp") and env["K8S_MCP_URL"].endswith(":8104/mcp")
-    assert "remediation-agent:8204" in env["AGENT_URLS"]
+def env_of(name, container=0):
+    return {e["name"]: e.get("value") for e in deployment(name)["spec"]["template"]["spec"]["containers"][container]["env"]}
 
 
-def test_every_agent_has_its_own_service_and_public_url():
+AGENT_PODS = {"agents-readonly": {"incident-commander", "metrics-agent", "logs-agent"},
+              "remediation-agent": {"remediation-agent"}}
+
+
+def test_only_the_gateway_reaches_mcp_servers_and_agents():
+    policies = {o["metadata"]["name"]: o["spec"] for _, o in objects() if o["kind"] == "NetworkPolicy"}
+    assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only"}
+    mcp = policies["mcp-servers-from-gateway-only"]
+    assert mcp["podSelector"]["matchExpressions"][0]["values"] == ["metrics-mcp", "logs-mcp", "k8s-mcp"]
+    for spec in policies.values():
+        assert spec["policyTypes"] == ["Ingress"]
+        assert [r["from"] for r in spec["ingress"]] == [[{"podSelector": {"matchLabels": {"app": "gateway"}}}]]
+    for name in AGENT_PODS:
+        assert deployment(name)["spec"]["template"]["metadata"]["labels"]["opsmesh.io/agent"] == "true"
+
+
+def test_agents_know_only_the_gateway():
+    for name, agents in AGENT_PODS.items():
+        pod = deployment(name)["spec"]["template"]
+        assert pod["spec"]["automountServiceAccountToken"] is False
+        env = env_of(name)
+        assert set(env["AGENTS"].split(",")) == agents
+        urls = {k: v for k, v in env.items() if k.endswith("_URL") and k not in ("GATEWAY_URL",) and v}
+        urls |= {"AGENT_URLS": env.get("AGENT_URLS")} if env.get("AGENT_URLS") else {}
+        for key, value in urls.items():
+            for url in value.split(","):
+                assert url.startswith(("http://gateway:8300/", "http://localhost:8300/")), (name, key, url)
+        assert env["GATEWAY_URL"] == "http://gateway:8300"
+
+
+def test_card_urls_are_gateway_urls_the_gateway_accepts():
     from agents.identities import ALL
 
-    services = {o["metadata"]["name"]: o["spec"]["ports"][0]["port"] for p, o in objects()
+    accepted = env_of("gateway")["GATEWAY_PUBLIC_URLS"].split(",")
+    for pod, agents in AGENT_PODS.items():
+        env = env_of(pod)
+        for name in agents:
+            url = env[f"{name.upper().replace('-', '_')}_PUBLIC_URL"]
+            assert any(url == f"{base}/a2a/{name}" for base in accepted), url
+    assert set().union(*AGENT_PODS.values()) == set(ALL)
+
+
+def test_each_agent_pod_mounts_only_its_own_keys():
+    secrets = {}
+    for name in AGENT_PODS:
+        volumes = deployment(name)["spec"]["template"]["spec"]["volumes"]
+        secrets[name] = [v["secret"]["secretName"] for v in volumes if "secret" in v]
+    assert secrets == {"agents-readonly": ["agent-keys-readonly"], "remediation-agent": ["agent-key-remediation"]}
+    script = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    remediation = next(line for line in script.splitlines() if line.startswith("secret agent-key-remediation"))
+    readonly = next(line for line in script.splitlines() if line.startswith("secret agent-keys-readonly"))
+    assert remediation.count("--from-file") == 1 and "remediation-agent.pem" in remediation
+    assert "remediation" not in readonly
+    gateway = next(line for line in script.splitlines() if line.startswith("secret gateway-keys"))
+    assert gateway.split()[-1] == "--from-file=.keys/gateway"  # public keys and the issuer key, no agent key
+
+
+def test_every_agent_has_its_own_cluster_internal_service():
+    from agents.identities import ALL
+
+    services = {o["metadata"]["name"]: o["spec"] for p, o in objects()
                 if o["kind"] == "Service" and p == "opsmesh/agents.yaml"}
-    assert services == {name: identity.port for name, identity in ALL.items()}
-    (agents,) = [o for _, o in objects() if o["kind"] == "Deployment" and o["metadata"]["name"] == "agents"]
-    env = {e["name"] for e in agents["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert {f"{n.upper().replace('-', '_')}_PUBLIC_URL" for n in ALL} <= env
+    assert {n: s["ports"][0]["port"] for n, s in services.items()} == {n: i.port for n, i in ALL.items()}
+    assert all(s.get("type", "ClusterIP") == "ClusterIP" for s in services.values())
+    for pod, agents in AGENT_PODS.items():
+        for name in agents:
+            assert services[name]["selector"] == {"app": pod}
+
+
+def test_the_gateway_is_the_only_way_in_from_this_machine():
+    node_ports = {o["metadata"]["name"] for p, o in objects() if o["kind"] == "Service" and o["spec"].get("type") == "NodePort"}
+    assert node_ports == {"gateway", "prometheus", "grafana"}
+    script = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    assert "127.0.0.1:8300:30830" in script and "8201" not in script
+
+
+def test_opa_is_a_localhost_sidecar_and_the_gateway_fails_closed():
+    gw = deployment("gateway")
+    assert gw["spec"]["replicas"] == 1 and gw["spec"]["strategy"] == {"type": "Recreate"}
+    gateway, opa = gw["spec"]["template"]["spec"]["containers"]
+    assert "--addr=127.0.0.1:8181" in opa["args"] and "--ignore=.*" in opa["args"]
+    assert env_of("gateway")["GOVERNANCE_MODE"] == "enforce" and env_of("gateway")["OPA_URL"] == "http://127.0.0.1:8181"
+    assert gateway["readinessProbe"]["httpGet"]["path"] == "/ready"
+    volumes = {v["name"]: v for v in gw["spec"]["template"]["spec"]["volumes"]}
+    assert "persistentVolumeClaim" in volumes["data"]  # the decision log outlives the pod
+
+
+def test_docker_compose_agents_cannot_reach_the_mcp_servers():
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    agents = ["metrics-agent", "logs-agent", "incident-commander"]
+    for name in agents:
+        assert services[name].get("networks", compose["x-agent"]["networks"]) == ["agents"]
+        assert "ports" not in services[name]
+    members = {n for n, s in services.items() if "agents" in (s.get("networks") or [])}
+    assert members == {"gateway"} | set(agents)
 
 
 @pytest.mark.parametrize("alert", [

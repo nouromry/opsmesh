@@ -827,9 +827,19 @@ class Gateway:
         return JSONResponse({"status": "ok", "mode": self.s.mode, "kill_switch": self.kill.mode(),
                              "policy_version": self.version})
 
+    async def ready(self, _request: Request) -> Response:
+        """Ready only when the policy engine answers with a real decision: until then every request
+        would be denied, so Kubernetes should send no traffic here (readinessProbe)."""
+        if self.s.mode == "off":
+            return JSONResponse({"ready": True, "policy": "off"})
+        probe = await self.policy.decide({})  # no caller: a loaded policy denies it without an error
+        ok = not probe.error
+        return JSONResponse({"ready": ok, "policy": "ok" if ok else "; ".join(probe.reasons)}, status_code=200 if ok else 503)
+
     def routes(self) -> list[Route]:
         return [
             Route("/health", self.health),
+            Route("/ready", self.ready),
             Route("/token", self.token, methods=["POST"]),
             Route("/mcp/{route}", self.mcp, methods=["GET", "POST", "DELETE"]),
             Route("/a2a/{agent}/.well-known/agent-card.json", self.a2a_card, methods=["GET"]),

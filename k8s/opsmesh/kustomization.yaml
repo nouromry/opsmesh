@@ -5,3 +5,5 @@ resources:
   - mcp-servers.yaml
   - k8s-mcp.yaml
   - agents.yaml
+  - gateway.yaml
+  - network-policies.yaml   # only the gateway reaches MCP servers and agents

@@ -206,6 +206,8 @@ async def test_policy_engine_down_means_deny(tmp_path, keys, router):
 
     gw = make_gateway(tmp_path, keys, OpaPolicy("http://127.0.0.1:8181", transport=Down()), router)
     async with client(gw) as http:
+        ready = await http.get("/ready")
+        assert ready.status_code == 503 and "failing closed" in ready.json()["policy"]
         r = await post_mcp(http, "metrics", call_body("list_services"), token(gw, "metrics-agent"))
     assert result_of(r)["isError"] and "failing closed" in result_of(r)["content"][0]["text"]
     assert router.seen == []

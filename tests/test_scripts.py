@@ -46,6 +46,24 @@ async def test_each_scenario_is_injected_scored_and_reset():
     assert "root cause 3/4 (75%), action 1/4 (25%), 28 LLM calls, model m" in out and "LLM calls" in out.splitlines()[0]
 
 
+async def test_each_row_counts_the_gateways_decisions_for_its_incident():
+    asked = []
+
+    async def decisions(incident):
+        asked.append(incident)
+        return {"allow": 20, "deny": 1, "require_approval": 1}
+
+    rows, _ = await run_eval(["errors", "latency"], lambda _: None, lambda w: _report(), 0, 0, say=lambda _: None,
+                             decisions=decisions)
+    assert asked == ["i", "i"] and [(r.allow, r.deny, r.require_approval) for r in rows] == [(20, 1, 1)] * 2
+    out = table(rows, "m")
+    assert "20/1/1" in out and "gateway decisions: 40 allow, 2 deny, 2 require_approval" in out
+
+
+async def _report():
+    return report("inventory")
+
+
 async def test_rate_limit_stops_the_eval_and_resets_the_fault():
     rows, stopped, chaos, windows = await evaluate([report("inventory"), AgentError(RATE_LIMITED, "quota", llm_calls=3)])
     assert stopped.code == RATE_LIMITED and len(rows) == 2 and len(windows) == 2  # nothing tried after the limit

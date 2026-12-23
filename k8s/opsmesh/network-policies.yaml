@@ -1,0 +1,26 @@
+# Nothing reaches an MCP server or an agent except the governance gateway. An agent that is taken
+# over cannot skip the policy by calling k8s-mcp or another agent directly
+# (scripts/check_netpol.sh proves it on the live cluster). k3s enforces NetworkPolicies itself.
+# Kubernetes always allows the node's own traffic (kubelet readiness probes).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-servers-from-gateway-only
+spec:
+  podSelector:
+    matchExpressions: [{key: app, operator: In, values: [metrics-mcp, logs-mcp, k8s-mcp]}]
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: gateway}}}]
+      ports: [{port: 8101}, {port: 8102}, {port: 8103}, {port: 8104}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-from-gateway-only
+spec:
+  podSelector: {matchLabels: {opsmesh.io/agent: "true"}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: gateway}}}]
+      ports: [{port: 8201}, {port: 8202}, {port: 8203}, {port: 8204}]

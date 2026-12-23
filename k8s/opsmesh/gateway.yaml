@@ -1,0 +1,96 @@
+# The governance gateway: the only way to an MCP server or an agent. OPA runs next to it in the same
+# pod and is reachable only on localhost. Made by cluster_up.sh, never stored in the repo:
+#   Secret gateway-keys       issuer key, agents' and humans' public keys (.keys/gateway/)
+#   ConfigMap opa-policies    policies/gateway.rego and policies/data.json
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kill-switch
+data:
+  # off | read-only | stop. Edit it to stop the agents without the API:
+  #   kubectl --context k3d-opsmesh -n opsmesh patch configmap kill-switch -p '{"data":{"mode":"stop"}}'
+  # The kubelet updates the mounted file within about a minute. The stricter of this and the API wins.
+  mode: "off"
+---
+# The decision log (append-only JSON lines) and approved re-pins. Counters are rebuilt from the log
+# when the gateway starts, so this must outlive the pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests: {storage: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels: {app: gateway}
+spec:
+  replicas: 1   # counters and pending approvals live in this one process
+  strategy: {type: Recreate}   # never two gateways writing one log
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: gateway
+          image: opsmesh/gateway:0.4.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: GOVERNANCE_MODE, value: enforce}
+            - {name: GATEWAY_KEY_DIR, value: /run/opsmesh/gateway}
+            - {name: GATEWAY_DATA_DIR, value: /data}
+            - {name: POLICY_DIR, value: /policies}
+            - {name: OPA_URL, value: "http://127.0.0.1:8181"}
+            - {name: GATEWAY_PUBLIC_URLS, value: "http://gateway:8300,http://localhost:8300"}
+            - {name: KILL_SWITCH_FILE, value: /etc/opsmesh/kill-switch/mode}
+          ports: [{name: http, containerPort: 8300}]
+          readinessProbe:   # ready only when OPA gives real decisions
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: keys, mountPath: /run/opsmesh/gateway, readOnly: true}
+            - {name: policies, mountPath: /policies, readOnly: true}   # for the policy version in the log
+            - {name: kill-switch, mountPath: /etc/opsmesh/kill-switch, readOnly: true}
+            - {name: data, mountPath: /data}
+        - name: opa
+          image: openpolicyagent/opa:1.23.3-static
+          imagePullPolicy: IfNotPresent
+          # ".*" skips the ConfigMap's hidden ..data copies, which would load every rule twice.
+          args: [run, --server, --addr=127.0.0.1:8181, --log-level=error, "--ignore=.*", "--ignore=*_test.rego", /policies]
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {memory: 64Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: policies, mountPath: /policies, readOnly: true}
+      volumes:
+        - name: keys
+          secret: {secretName: gateway-keys, defaultMode: 0440}
+        - name: policies
+          configMap: {name: opa-policies}
+        - name: kill-switch
+          configMap: {name: kill-switch}
+        - name: data
+          persistentVolumeClaim: {claimName: gateway-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  type: NodePort
+  selector: {app: gateway}
+  ports: [{name: http, port: 8300, targetPort: http, nodePort: 30830}]   # localhost:8300 (cluster_up.sh)

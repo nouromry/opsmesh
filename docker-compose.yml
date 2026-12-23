@@ -12,12 +12,16 @@ x-agent: &agent
   image: opsmesh-agents
   env_file: [{path: .env, required: false}]   # API keys and budgets
   extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama on the host
+  networks: [agents]   # the gateway is the only other member: no direct way to an MCP server
+  depends_on: [gateway]
   restart: unless-stopped
 
 # ${LLM_MODEL} here lets a shell variable override .env (used by scripts/eval_scenarios.py --model)
 x-agent-env: &agent-env
   LLM_MODEL: ${LLM_MODEL:-gemini/gemini-3.8-flash}
   OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
+  GATEWAY_URL: http://gateway:8300
+  OPSMESH_KEY_DIR: /run/opsmesh/keys
 
 services:
   # ---------- ShopLite: the system the agents will look after ----------
@@ -59,46 +63,86 @@ services:
     volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
     ports: ["3000:3000"]
 
-  # ---------- MCP servers (read-only in Phase 1) ----------
+  # ---------- MCP servers (read-only in Phase 1); only the gateway reaches them ----------
   metrics-mcp:
     build: {context: ., dockerfile: mcp_servers/Dockerfile}
     command: ["python", "-m", "mcp_servers.metrics.server"]
     environment: {PROMETHEUS_URL: "http://prometheus:9090", PORT: "8101"}
-    ports: ["8101:8101"]
+    ports: ["127.0.0.1:8101:8101"]
   logs-mcp:
     build: {context: ., dockerfile: mcp_servers/Dockerfile}
     command: ["python", "-m", "mcp_servers.logs.server"]
     environment: {LOKI_URL: "http://loki:3100", PORT: "8102"}
-    ports: ["8102:8102"]
+    ports: ["127.0.0.1:8102:8102"]
 
-  # ---------- AI agents (A2A). Calls are unauthenticated until Phase 4, so localhost only ----------
+  # ---------- Governance gateway (Phase 4): the one way to the tools and the agents ----------
+  keys:   # makes missing keys in ./.keys (ignored by git), then exits; existing keys are kept
+    build: {context: ., dockerfile: gateway/Dockerfile}
+    image: opsmesh-gateway
+    command: ["python", "scripts/keys.py", "--dir", "/keys", "--human", "${OPSMESH_HUMAN:-operator}"]
+    user: "${OPSMESH_UID:-0}:${OPSMESH_GID:-0}"   # on Linux: OPSMESH_UID=$(id -u) OPSMESH_GID=$(id -g)
+    volumes: ["./.keys:/keys"]
+    restart: "no"
+  gateway:
+    image: opsmesh-gateway
+    depends_on:
+      keys: {condition: service_completed_successfully}
+    environment:
+      GOVERNANCE_MODE: ${GOVERNANCE_MODE:-enforce}
+      ALLOW_UNSAFE_EVAL: ${ALLOW_UNSAFE_EVAL:-}
+      GATEWAY_KEY_DIR: /run/opsmesh/gateway
+      GATEWAY_DATA_DIR: /data
+      POLICY_DIR: /policies
+      OPA_URL: http://127.0.0.1:8181
+      GATEWAY_PUBLIC_URLS: http://gateway:8300,http://localhost:8300
+    volumes:
+      - ./.keys/gateway:/run/opsmesh/gateway:ro   # public keys and the issuer key only
+      - ./policies:/policies:ro
+      - gateway-data:/data   # decision log: counters survive a restart
+    networks: [default, agents]
+    ports: ["127.0.0.1:8300:8300"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8300/ready')"]
+      interval: 5s
+    restart: unless-stopped
+  opa:   # shares the gateway's network namespace: reachable on its localhost only, like a sidecar
+    image: openpolicyagent/opa:1.23.3-static
+    network_mode: "service:gateway"
+    command: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=error", "--ignore=*_test.rego", "/policies"]
+    volumes: ["./policies:/policies:ro"]
+    restart: unless-stopped
+
+  # ---------- AI agents (A2A). Reached only through the gateway; each holds only its own key ----------
   metrics-agent:
     <<: *agent
     command: ["python", "-m", "agents.metrics_agent.server"]
     environment:
       <<: *agent-env
       PORT: "8202"
-      PUBLIC_URL: http://metrics-agent:8202
-      METRICS_MCP_URL: http://metrics-mcp:8101/mcp
-    ports: ["127.0.0.1:8202:8202"]
-    depends_on: [metrics-mcp]
+      PUBLIC_URL: http://gateway:8300/a2a/metrics-agent
+      METRICS_MCP_URL: http://gateway:8300/mcp/metrics
+    volumes: ["./.keys/agents/metrics-agent:/run/opsmesh/keys:ro"]
   logs-agent:
     <<: *agent
     command: ["python", "-m", "agents.logs_agent.server"]
     environment:
       <<: *agent-env
       PORT: "8203"
-      PUBLIC_URL: http://logs-agent:8203
-      LOGS_MCP_URL: http://logs-mcp:8102/mcp
-    ports: ["127.0.0.1:8203:8203"]
-    depends_on: [logs-mcp]
+      PUBLIC_URL: http://gateway:8300/a2a/logs-agent
+      LOGS_MCP_URL: http://gateway:8300/mcp/logs
+    volumes: ["./.keys/agents/logs-agent:/run/opsmesh/keys:ro"]
   incident-commander:
     <<: *agent
     command: ["python", "-m", "agents.commander.server"]
     environment:
       <<: *agent-env
       PORT: "8201"
-      PUBLIC_URL: http://localhost:8201   # called from the host by scripts/investigate.py
-      AGENT_URLS: http://metrics-agent:8202,http://logs-agent:8203
-    ports: ["127.0.0.1:8201:8201"]
-    depends_on: [metrics-agent, logs-agent]
+      PUBLIC_URL: http://localhost:8300/a2a/incident-commander   # called from the host by scripts/investigate.py
+      AGENT_URLS: http://gateway:8300/a2a/metrics-agent,http://gateway:8300/a2a/logs-agent
+    volumes: ["./.keys/agents/incident-commander:/run/opsmesh/keys:ro"]
+
+networks:
+  agents: {}
+
+volumes:
+  gateway-data: {}

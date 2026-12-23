@@ -3,7 +3,9 @@
 #   ./scripts/cluster_up.sh
 #   PAUSE_CONTAINERS="mysql-db" ./scripts/cluster_up.sh   # stop other containers to free memory;
 #                                                        # cluster_down.sh starts them again
-# Needs: docker, k3d, kubectl (looked up in $PATH and ~/bin). Expected memory use: about 1.6 GB.
+#   OPSMESH_HUMAN=alice ./scripts/cluster_up.sh           # name of the approver key (default operator)
+# Needs: docker, k3d, kubectl (looked up in $PATH and ~/bin). Expected memory use: about 1.9 GB.
+# Keys (.keys/, ignored by git) are made once and reused; they go into the cluster as Secrets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/bin:$PATH"
@@ -13,7 +15,8 @@ K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.37.4-k3s1}   # keep in step with the kubec
 SHOP_IMAGE=opsmesh/shop:1.0.0
 # Built here and imported into the node. Public images (Prometheus, Loki, Grafana,
 # kube-state-metrics; pinned in k8s/) are pulled by the node itself.
-IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.3.0 opsmesh/agents:0.3.0)
+GATEWAY_IMAGE=opsmesh/gateway:0.4.0
+IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.4.0 opsmesh/agents:0.4.0 "$GATEWAY_IMAGE")
 
 # Every kubectl call names the context, so the user's current kubectl context is never changed.
 kubectl() { command kubectl --context "k3d-$CLUSTER" "$@"; }
@@ -33,13 +36,19 @@ for c in ${PAUSE_CONTAINERS:-}; do
   fi
 done
 
+if k3d cluster get "$CLUSTER" >/dev/null 2>&1 \
+   && ! docker inspect -f '{{json .HostConfig.PortBindings}}' "k3d-$CLUSTER-server-0" 2>/dev/null | grep -q 30830; then
+  echo "The cluster was made before Phase 4 (no gateway port). Run ./scripts/cluster_down.sh first."
+  exit 1
+fi
 if ! k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
-  # One server node, no load balancer container, no ingress/metrics-server/storage add-ons.
-  # Only the commander, Prometheus and Grafana are reachable, and only from this machine.
+  # One server node, no load balancer container, no ingress or metrics-server. local-storage stays:
+  # the gateway's decision log needs a volume that outlives its pod.
+  # Only the gateway, Prometheus and Grafana are reachable, and only from this machine.
   k3d cluster create "$CLUSTER" --image "$K3S_IMAGE" --servers 1 --agents 0 --no-lb --wait \
     --kubeconfig-update-default --kubeconfig-switch-context=false \
-    --k3s-arg "--disable=traefik,servicelb,metrics-server,local-storage@server:0" \
-    -p "127.0.0.1:8201:30201@server:0:direct" -p "127.0.0.1:9090:30090@server:0:direct" \
+    --k3s-arg "--disable=traefik,servicelb,metrics-server@server:0" \
+    -p "127.0.0.1:8300:30830@server:0:direct" -p "127.0.0.1:9090:30090@server:0:direct" \
     -p "127.0.0.1:3000:30300@server:0:direct"
 fi
 
@@ -47,8 +56,15 @@ echo "building images"
 docker build -q -t "$SHOP_IMAGE" services/shop >/dev/null
 docker tag "$SHOP_IMAGE" opsmesh/shop:1.1.0   # same code; the "bad_deploy" scenario enables its bug by env
 docker build -q -t opsmesh/loadgen:1.0.0 loadgen >/dev/null
-docker build -q -t opsmesh/mcp:0.3.0 -f mcp_servers/Dockerfile . >/dev/null
-docker build -q -t opsmesh/agents:0.3.0 -f agents/Dockerfile . >/dev/null
+docker build -q -t opsmesh/mcp:0.4.0 -f mcp_servers/Dockerfile . >/dev/null
+docker build -q -t opsmesh/agents:0.4.0 -f agents/Dockerfile . >/dev/null
+docker build -q -t "$GATEWAY_IMAGE" -f gateway/Dockerfile . >/dev/null
+
+# Keys: made inside the gateway image, so the host needs no Python packages. Existing keys are kept.
+mkdir -p .keys
+host_dir=$(pwd -W 2>/dev/null || pwd)   # Git Bash on Windows: C:/... for docker
+MSYS_NO_PATHCONV=1 docker run --rm --user "$(id -u):$(id -g)" -v "$host_dir/.keys:/keys" "$GATEWAY_IMAGE" \
+  python scripts/keys.py --dir /keys --human "${OPSMESH_HUMAN:-operator}"
 echo "importing images into the cluster (no registry needed)"
 # One at a time, and checked: k3d can report success for an image that did not arrive.
 for img in "${IMAGES[@]}"; do
@@ -64,6 +80,14 @@ if ! kubectl -n opsmesh get secret k8s-mcp-confirm-key >/dev/null 2>&1; then
   kubectl -n opsmesh create secret generic k8s-mcp-confirm-key \
     --from-literal=key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >/dev/null
 fi
+# Each pod gets only the keys it needs: the gateway the public keys and its issuer key, the
+# read-only agents' pod their three keys, the remediation pod its own key only.
+secret() { kubectl -n opsmesh create secret generic "$@" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
+secret gateway-keys --from-file=.keys/gateway
+secret agent-keys-readonly $(for a in incident-commander metrics-agent logs-agent; do echo "--from-file=.keys/agents/$a/$a.pem"; done)
+secret agent-key-remediation --from-file=.keys/agents/remediation-agent/remediation-agent.pem
+kubectl -n opsmesh create configmap opa-policies --from-file=policies/gateway.rego --from-file=policies/data.json \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 if [ -f .env ]; then
   kubectl -n opsmesh create secret generic llm-env --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 else
@@ -75,4 +99,8 @@ for ns in shop observability opsmesh; do
   for d in $(kubectl -n "$ns" get deploy -o name); do kubectl -n "$ns" rollout status "$d" --timeout=180s; done
 done
 echo
-echo "Cluster ready. Prometheus http://localhost:9090  Grafana http://localhost:3000  commander http://localhost:8201"
+# The policy is read when OPA starts: restart the pod so a changed policy takes effect.
+kubectl -n opsmesh rollout restart deploy/gateway >/dev/null && kubectl -n opsmesh rollout status deploy/gateway --timeout=120s
+echo
+echo "Cluster ready. Gateway http://localhost:8300  Prometheus http://localhost:9090  Grafana http://localhost:3000"
+echo "Your approver key: .keys/humans/${OPSMESH_HUMAN:-operator}.pem (scripts/approve.py, scripts/investigate.py)"

@@ -2,7 +2,7 @@
 
 A write is held as a pending approval, bound to its exact arguments and confirm token, decided by a
 human credential only, expires no later than the token, and is sent by the gateway itself. Counters
-survive a restart; pending approvals do not.
+and pending approvals survive a restart (SQLite, cross-checked against the decision log).
 """
 
 from __future__ import annotations
@@ -209,8 +209,8 @@ async def test_an_approval_never_outlives_its_confirm_token(gw, kube, clock):
     async with client(gw) as http:
         held = await hold(http, gw)
     approval = gw.approvals.items[held["approval_id"]]
-    dry = next(iter(gw.approvals.dry_runs.values()))
-    assert approval.expires_at == dry.expires_at == clock() + 600  # the token's TTL (mcp_servers/k8s/confirm.py)
+    (dry_expires,) = [row[0] for row in gw.store.db.execute("SELECT expires_at FROM dry_runs")]
+    assert approval.expires_at == dry_expires == clock() + 600  # the token's TTL (mcp_servers/k8s/confirm.py)
     clock.t = approval.expires_at  # a human approves at the very last moment, but too late
     await gw.execute(approval, "alice")
     assert approval.status == "expired" and writes(kube) == []
@@ -255,21 +255,91 @@ async def test_a_restart_does_not_reset_the_blast_radius(new_gateway, keydir, ku
         second = await post_mcp(http, "k8s", call_body("restart_deployment", {"name": "checkout",
                                 "confirm_token": secret}), t)
     assert result_of(second)["isError"] and "blast radius: incident inc-1 already had 1 applied change" in second.text
-    assert records(restarted)[-1]["decision"] == "deny" and restarted.approvals.items == {}
+    assert records(restarted)[-1]["decision"] == "deny"
+    assert restarted.approvals.items[held["approval_id"]].status == "executed"  # loaded from SQLite
+    assert not [r for r in records(restarted) if r["event"] == "alert"]  # SQLite and the log agree
     assert len(writes(kube)) == 1
 
 
-async def test_pending_approvals_are_lost_on_a_restart(new_gateway, keydir, kube):
+async def test_a_pending_approval_survives_restarts_and_executes_exactly_once(new_gateway, keydir, kube):
     first = new_gateway()
     async with client(first) as http:
         held = await hold(http, first)
     restarted = new_gateway()
     async with client(restarted) as http:
-        gone = await http.get(f"/approvals/{held['approval_id']}", headers=bearer(human(keydir)))
-        late = await http.post(f"/approvals/{held['approval_id']}/approve", json={"args_hash": "x"},
-                               headers=bearer(human(keydir)))
-    assert gone.status_code == late.status_code == 404 and "restart" in gone.json()["error"]
-    assert writes(kube) == []
+        listed = (await http.get("/approvals?status=pending", headers=bearer(human(keydir)))).json()["approvals"]
+        assert [a["id"] for a in listed] == [held["approval_id"]]
+        r = await approve(http, keydir, held["approval_id"])
+        again = await approve(http, keydir, held["approval_id"])
+    assert r.status_code == 200 and r.json()["status"] == "executed" and again.status_code == 409
+    third = new_gateway()
+    async with client(third) as http:
+        late = await approve(http, keydir, held["approval_id"], args_hash=r.json()["args_hash"])
+    assert late.status_code == 409 and "executed" in late.json()["error"]
+    assert len(writes(kube)) == 1
+    # Final: the confirm token is not kept on disk any more.
+    assert "confirm_token" not in (third.s.data_dir / "gateway.db").read_bytes().decode("latin-1")
+
+
+async def test_an_approval_interrupted_while_executing_is_never_sent_again(new_gateway, keydir, kube):
+    """The gateway died between "executing" and the answer: nobody knows if Kubernetes got it."""
+    first = new_gateway()
+    async with client(first) as http:
+        held = await hold(http, first)
+    assert first.approvals.begin(first.approvals.items[held["approval_id"]])  # ... and then the process dies
+    restarted = new_gateway()
+    approval = restarted.approvals.items[held["approval_id"]]
+    assert approval.status == "unknown" and "Check the cluster" in approval.message
+    (alert,) = [r for r in records(restarted) if r["event"] == "alert"]
+    assert (alert["alert"], alert["approval_id"], alert["decision"], alert["blocked"]) == (
+        "approval_interrupted", held["approval_id"], "alert", False)
+    async with client(restarted) as http:
+        r = await approve(http, keydir, held["approval_id"], args_hash=approval.args_hash)
+    assert r.status_code == 409 and writes(kube) == []
+
+
+async def test_two_approvers_at_once_send_the_change_once(gw, keydir, kube):
+    async with client(gw) as http:
+        held = await hold(http, gw)
+        h = (await http.get(f"/approvals/{held['approval_id']}", headers=bearer(human(keydir)))).json()["args_hash"]
+        results = await asyncio.gather(*[approve(http, keydir, held["approval_id"], args_hash=h) for _ in range(5)])
+    assert sorted(r.status_code for r in results) == [200, 409, 409, 409, 409]
+    assert len(writes(kube)) == 1
+
+
+@pytest.mark.parametrize("damage", ["sqlite_lower", "log_deleted"])
+async def test_counters_that_disagree_raise_an_alert_and_the_stricter_wins(new_gateway, keydir, kube, damage):
+    first = new_gateway()
+    async with client(first) as http:
+        held = await hold(http, first)
+        assert (await approve(http, keydir, held["approval_id"])).json()["status"] == "executed"
+    first.log.close()
+    if damage == "sqlite_lower":   # someone reset the database
+        first.store.db.execute("DELETE FROM counters")
+    else:                          # someone removed the decision log
+        (first.s.data_dir / "decisions.jsonl").unlink()
+    restarted = new_gateway()
+    alerts = [r for r in records(restarted) if r["event"] == "alert" and r["alert"] == "counters_mismatch"]
+    assert len(alerts) == 1 and {"counter": "applied_writes", "key": "inc-1",
+                                 "log": 0 if damage == "log_deleted" else 1,
+                                 "sqlite": 1 if damage == "log_deleted" else 0} in alerts[0]["differences"]
+    async with client(restarted) as http:   # the blast radius still holds
+        t = agent(restarted)
+        secret = await dry_run(http, t, "restart_deployment", {"name": "checkout"})
+        second = await post_mcp(http, "k8s", call_body("restart_deployment", {"name": "checkout",
+                                "confirm_token": secret}), t)
+    assert "blast radius" in second.text and len(writes(kube)) == 1
+
+
+async def test_the_kill_switch_survives_in_sqlite_too(new_gateway, keydir):
+    first = new_gateway()
+    async with client(first) as http:
+        await http.post("/kill-switch", json={"mode": "read-only"}, headers=bearer(human(keydir)))
+    first.log.close()
+    (first.s.data_dir / "decisions.jsonl").unlink()
+    restarted = new_gateway()
+    assert restarted.kill.mode() == "read-only"
+    assert [r["alert"] for r in records(restarted) if r["event"] == "alert"] == ["kill_switch_mismatch"]
 
 
 # ---------------- end to end: investigate.py -> commander -> agents -> k8s-mcp, all through the gateway ----------------

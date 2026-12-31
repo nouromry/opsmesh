@@ -44,6 +44,7 @@ from gateway.policy import Decision, Policy
 from gateway.registry import A2A_UPSTREAMS, HUMAN_A2A_PEERS, MCP_UPSTREAMS, scopes_for, upstream
 from gateway.screen import screen_tools
 from gateway.state import KILL_MODES, REPLAY_WINDOW_S, Counters, KillSwitch
+from gateway.store import Store
 from gateway.tokens import GATEWAY, AuthError, Authenticator, Principal
 
 log = logging.getLogger("opsmesh.gateway")
@@ -178,6 +179,7 @@ class Gateway:
         self.issuer = Issuer(keys.issuer_private, keys.agents, lambda a: scopes_for(a, self.route_tools), clock=clock)
         self.auth = Authenticator(keys.issuer_public, keys.humans, frozenset(IDENTITIES), clock)
         self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream)
+        self.store = Store(settings.data_dir / "gateway.db")
         self.kill = KillSwitch(settings.kill_switch_file)
         self.counters = Counters()
         replayed = 0
@@ -188,8 +190,9 @@ class Gateway:
         log.info("rebuilt counters, kill switch and pin blocks from %d decision log records", replayed)
         self.http = httpx.AsyncClient(transport=upstream_transport, timeout=settings.mcp_timeout_s)
         self.cards: dict[str, float] = {}  # agent -> when its card last verified
-        self.approvals = Approvals()
+        self.approvals = Approvals(self.store, clock())
         self._approving = asyncio.Lock()
+        self.cross_check()
 
     # ----- shared steps -----
 
@@ -295,7 +298,40 @@ class Gateway:
         } | extra
         written = self.log.write(record)
         self.counters.observe(written, self.kill)
+        if written.get("event") == "kill_switch" and written.get("decision") == "allow":
+            self.store.set("kill_switch_api", self.kill.api_mode)
         return written
+
+    def alert(self, kind: str, reason: str, **fields: Any) -> dict[str, Any]:
+        """Something a human must look at. A log record (and the dashboard's alert list), never a decision."""
+        log.error("ALERT (%s): %s", kind, reason)
+        return self.record(Call("admin", "/gateway", method=kind, principal=GATEWAY, incident=fields.pop("incident", None)),
+                           Decision("alert", [reason], "high"), forwarded=False, status=0, event="alert", alert=kind,
+                           blocked=False, **fields)
+
+    def cross_check(self) -> None:
+        """On start: SQLite against the decision log. Any difference is an alert; the stricter value wins."""
+        diffs = self.counters.reconcile(self.store.counters(self.clock() - REPLAY_WINDOW_S))
+        if diffs:
+            self.alert("counters_mismatch", f"{len(diffs)} counter(s) differ between SQLite and the decision log; "
+                       "kept the higher value of each", differences=diffs[:20])
+        stored_kill = self.store.get("kill_switch_api") or "off"
+        if stored_kill != self.kill.api_mode:
+            strict = max(stored_kill, self.kill.api_mode, key=KILL_MODES.index)
+            self.alert("kill_switch_mismatch", f"kill switch is {stored_kill} in SQLite but {self.kill.api_mode} in the "
+                       f"decision log; using {strict}", sqlite=stored_kill, log=self.kill.api_mode)
+            self.kill.api_mode = strict
+            self.store.set("kill_switch_api", strict)
+        for (kind, key), value in self.counters.values().items():  # from now on SQLite follows every change
+            self.store.put_counter(kind, key, value, self.clock())
+        self.counters.store = self.store
+        for approval in self.approvals.interrupted():
+            self.approvals.finish(approval, "unknown", "the gateway stopped while sending this change; it was not "
+                                  "sent again. Check the cluster before doing anything else.")
+            self.alert("approval_interrupted", f"approval {approval.id} ({approval.tool} on "
+                       f"{approval.args.get('name')}) was executing when the gateway stopped; its outcome is unknown",
+                       incident=approval.incident_id, approval_id=approval.id, requested_by=approval.requested_by,
+                       approved_by=approval.decided_by)
 
     async def body(self, request: Request) -> bytes:
         raw = b""
@@ -714,8 +750,7 @@ class Gateway:
             return JSONResponse({"error": e.reason}, status_code=e.status)
         approval = self.approvals.get(request.path_params["id"], self.clock())
         if approval is None:
-            return JSONResponse({"error": "no such approval (pending approvals are lost when the gateway restarts)"},
-                                status_code=404)
+            return JSONResponse({"error": "no such approval"}, status_code=404)
         return JSONResponse(approval.public())
 
     async def approval_decide(self, request: Request) -> Response:
@@ -729,7 +764,7 @@ class Gateway:
                 human = self.human(request, "approve", call)
                 approval = self.approvals.get(request.path_params["id"], self.clock())
                 if approval is None:
-                    raise Rejected(404, "no such approval (pending approvals are lost when the gateway restarts)")
+                    raise Rejected(404, "no such approval")
                 call.route, call.tool, call.args, call.incident = approval.route, approval.tool, approval.args, approval.incident_id
                 if approval.status != "pending":
                     raise Rejected(410 if approval.status == "expired" else 409, f"the approval is {approval.status}")
@@ -743,8 +778,8 @@ class Gateway:
             fields = {"approval_id": approval.id, "requested_by": approval.requested_by}
             if verb == "deny":
                 reason = str(payload.get("reason") or "no reason given")[:500]
-                approval.status, approval.decided_by, approval.decided_at = "denied", human.name, self.clock()
-                approval.message = f"denied by {human.name}: {reason}"
+                self.approvals.finish(approval, "denied", f"denied by {human.name}: {reason}", decided_by=human.name,
+                                      decided_at=self.clock())
                 self.record(call, Decision.deny(approval.message, risk=approval.risk), forwarded=False, status=200,
                             event="approval", denied_by=human.name, **fields)
                 return JSONResponse(approval.public())
@@ -753,9 +788,19 @@ class Gateway:
                 self.record(call, Decision.deny(reason), forwarded=False, status=409, event="approval", **fields)
                 return JSONResponse({"error": reason}, status_code=409)
             approval.decided_by, approval.decided_at = human.name, self.clock()
+            if not self.approvals.begin(approval):  # on disk: pending -> executing, exactly once
+                return JSONResponse({"error": f"the approval is {approval.status}"}, status_code=409)
             self.record(call, Decision("allow", [f"approved by {human.name}"], approval.risk), forwarded=False,
                         status=200, event="approval", approved_by=human.name, **fields)
-            await self.execute(approval, human.name)
+            try:
+                await self.execute(approval, human.name)
+            except BaseException:  # a bug or a cancelled request: whether it reached Kubernetes is unknown
+                if approval.status == "executing":
+                    self.approvals.finish(approval, "unknown", "sending this change failed unexpectedly; it was not "
+                                          "sent again. Check the cluster.")
+                    self.alert("approval_interrupted", f"approval {approval.id} failed while executing; outcome unknown",
+                               incident=approval.incident_id, approval_id=approval.id)
+                raise
             return JSONResponse(approval.public(), status_code=200 if approval.status == "executed" else 409)
 
     async def execute(self, approval: Approval, approved_by: str) -> None:
@@ -769,7 +814,7 @@ class Gateway:
                   "executed_by": "gateway"}
 
         def fail(decision: Decision, status: int, final: str = "failed") -> None:
-            approval.status, approval.message = final, "; ".join(decision.reasons)
+            self.approvals.finish(approval, final, "; ".join(decision.reasons))
             call.principal = GATEWAY
             self.record(call, decision, forwarded=False, status=status, event="execution", **fields)
 
@@ -797,13 +842,13 @@ class Gateway:
         call.principal = GATEWAY
         if out.get("isError"):
             text = " ".join(c.get("text", "") for c in out.get("content", []) if isinstance(c, dict))[:500]
-            approval.status, approval.message = "failed", f"k8s-mcp refused: {text}"
+            self.approvals.finish(approval, "failed", f"k8s-mcp refused: {text}")
             self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=True, status=r.status_code,
                         event="execution", upstream_error=text, **fields)
             return
         result = out.get("structuredContent") or {}
-        approval.status, approval.result = "executed", result
-        approval.message = f"applied by the gateway after approval by {approved_by}"
+        self.approvals.finish(approval, "executed", f"applied by the gateway after approval by {approved_by}",
+                              result=result)
         self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=True, status=r.status_code,
                     event="execution", applied_write=result.get("target"), **fields)
 

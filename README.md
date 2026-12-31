@@ -229,7 +229,7 @@ python scripts/approve.py deny apr-3c9e51f0a7b2 --reason "not during the sale"
 - **`investigate.py --apply` only waits.** It prints the approval id and polls `GET /approvals/<id>` until the approval is executed, denied, expired or failed.
 - The API (`GET /approvals`, `POST /approvals/<id>/approve | deny`) is meant for the Slack approvals of Phase 5 too.
 
-**Restarts.** On startup the gateway rebuilds its budget and blast-radius counters, the kill switch and blocked pins from the last 24 hours of the decision log, so crashing it is no way around a limit (tested: apply one write, restart, the second write in the same incident is denied). **Pending approvals are kept in memory and are lost on a restart.** That costs nothing unsafe: they would expire within 10 minutes anyway, and the agent can plan again.
+**Restarts.** On startup the gateway rebuilds its budget and blast-radius counters, the kill switch and blocked pins from the last 24 hours of the decision log, so crashing it is no way around a limit (tested: apply one write, restart, the second write in the same incident is denied). Since Phase 5, pending approvals and the counters are also kept in SQLite on the same volume, so a pending approval survives a restart; see Phase 5.
 
 ### Kill switch and re-pinning
 

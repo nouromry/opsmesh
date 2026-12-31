@@ -8,12 +8,19 @@ the gateway stores that exact request as a pending approval instead of forwardin
     {id, incident_id, requested_by, tool, args, args_hash, diff (from the dry-run), risk, reasons, expires_at}
 
 The approval is bound to the exact arguments and the confirm token's hash: approving it sends the
-stored request and nothing else. It expires no later than the confirm token. Pending approvals live
-in memory only; a gateway restart drops them, and the agent has to plan again.
+stored request and nothing else. It expires no later than the confirm token.
+
+Approvals and dry-runs are kept in SQLite (gateway/store.py), so a pending approval survives a
+gateway restart. Executing one is a single conditional step, pending -> executing, so two approvers
+(or two gateway processes) can never both send it. If the gateway stops while an approval is
+executing, the restarted gateway marks it "unknown" and raises an alert: it is never sent again,
+because nobody can tell whether the first attempt reached Kubernetes. A human checks the cluster.
+The stored request holds the confirm token; it is cleared as soon as the approval is final.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import uuid
@@ -21,8 +28,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from gateway.decisions import now_iso
+from gateway.store import Store
 
-FINAL = ("executed", "denied", "expired", "failed")
+FINAL = ("executed", "denied", "expired", "failed", "unknown")
+KEEP_FINAL_S = 24 * 3600  # final approvals older than this are not loaded on start (they stay on disk)
 
 
 def _sha(value: Any) -> str:
@@ -79,7 +88,7 @@ class Approval:
     created_at: float
     expires_at: float
     replicas_before: int | None = None
-    status: str = "pending"  # pending | executed | denied | expired | failed
+    status: str = "pending"  # pending | executing | executed | denied | expired | failed | unknown
     decided_by: str | None = None
     decided_at: float | None = None
     message: str = ""
@@ -98,16 +107,24 @@ class Approval:
 
 
 class Approvals:
-    def __init__(self) -> None:
+    def __init__(self, store: Store | None = None, now: float = 0.0) -> None:
+        self.store = store or Store(None)
         self.items: dict[str, Approval] = {}
-        self.dry_runs: dict[str, DryRun] = {}  # confirm token hash -> what that token was issued for
+        fields = {f.name for f in dataclasses.fields(Approval)}
+        for data in self.store.approvals(now - KEEP_FINAL_S):
+            approval = Approval(**{k: v for k, v in data.items() if k in fields})
+            self.items[approval.id] = approval
+
+    def interrupted(self) -> list[Approval]:
+        """Approvals that were executing when the gateway stopped."""
+        return [a for a in self.items.values() if a.status == "executing"]
 
     def remember_dry_run(self, token: str, run: DryRun, now: float) -> None:
-        self.dry_runs = {h: d for h, d in self.dry_runs.items() if d.expires_at > now}
-        self.dry_runs[token_hash(token)] = run
+        self.store.put_dry_run(token_hash(token), run.expires_at, dataclasses.asdict(run), now)
 
     def dry_run_for(self, token: str) -> DryRun | None:
-        return self.dry_runs.get(token_hash(token))
+        data = self.store.dry_run(token_hash(token))
+        return DryRun(**data) if data else None
 
     def create(self, *, incident_id: str | None, agent: str, route: str, tool: str, args: dict[str, Any],
                token: str, dry: DryRun, risk: str, reasons: list[str], request: dict[str, Any], now: float,
@@ -119,7 +136,28 @@ class Approvals:
             expires_at=min(dry.expires_at, now + ttl_s), replicas_before=dry.replicas_before, request=request,
         )
         self.items[approval.id] = approval
+        self.save(approval)
         return approval
+
+    def save(self, approval: Approval) -> None:
+        if approval.status in FINAL:
+            approval.request = {}  # the confirm token is not needed any more: do not keep it on disk
+        self.store.put_approval(approval.id, approval.status, approval.incident_id, approval.created_at,
+                                dataclasses.asdict(approval))
+
+    def begin(self, approval: Approval) -> bool:
+        """pending -> executing, on disk first. False if someone else got there first."""
+        data = dataclasses.asdict(approval) | {"status": "executing"}
+        if not self.store.transition(approval.id, "pending", "executing", data):
+            return False
+        approval.status = "executing"
+        return True
+
+    def finish(self, approval: Approval, status: str, message: str, **changes: Any) -> None:
+        approval.status, approval.message = status, message
+        for name, value in changes.items():
+            setattr(approval, name, value)
+        self.save(approval)
 
     def get(self, approval_id: str, now: float) -> Approval | None:
         self.expire(now)
@@ -132,4 +170,4 @@ class Approvals:
     def expire(self, now: float) -> None:
         for a in self.items.values():
             if a.status == "pending" and now >= a.expires_at:
-                a.status, a.decided_at, a.message = "expired", a.expires_at, "nobody approved it before it expired"
+                self.finish(a, "expired", "nobody approved it before it expired", decided_at=a.expires_at)

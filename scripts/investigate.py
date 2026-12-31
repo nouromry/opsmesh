@@ -40,7 +40,7 @@ from agents.common.schema import ActionPlan  # noqa: E402
 GATEWAY_URL = os.getenv("OPSMESH_GATEWAY", "http://localhost:8300").rstrip("/")
 COMMANDER_URL = f"{GATEWAY_URL}/a2a/incident-commander/"
 DEFAULT_ALERT = "Users report problems with the shop. Find the root cause."
-FINAL = ("executed", "denied", "expired", "failed")
+FINAL = ("executed", "denied", "expired", "failed", "unknown")
 
 
 def new_incident_id() -> str:
@@ -61,7 +61,7 @@ async def investigate(
 async def wait_for_approval(approval_id: str, auth: HumanAuth, gateway: str = GATEWAY_URL, poll_s: float = 3,
                             transport: httpx.AsyncBaseTransport | None = None,
                             show: Any = None) -> dict[str, Any]:
-    """Polls the gateway until the approval is executed, denied, expired or failed."""
+    """Polls the gateway until the approval is final (executed, denied, expired, failed or unknown)."""
     seen = None
     async with httpx.AsyncClient(transport=transport, timeout=15) as http:
         while True:

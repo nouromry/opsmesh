@@ -41,7 +41,8 @@ SKILLS = {
 }
 
 # Every registered human key gets these roles. Phase 5 can split them per person.
-HUMAN_ROLES = frozenset({"investigate", "approve", "kill_switch", "repin", "policy"})
+HUMAN_ROLES = frozenset({"investigate", "approve", "kill_switch", "repin", "policy", "viewer"})
+VIEWER_ROLES = frozenset({"viewer"})   # a dashboard token (kind "viewer"): GET /api/* and nothing else
 
 
 def upstream(table: Mapping[str, tuple[str, str]], name: str) -> str | None:

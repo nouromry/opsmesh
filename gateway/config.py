@@ -70,6 +70,8 @@ class Settings:
     approvers_file: Path | None = None  # the Slack approver allow-list (gateway/approvers.py)
     loki_url: str | None = None  # a copy of every decision line and checkpoint (gateway/audit.py)
     audit_checkpoint_every: int = 100
+    dashboard_dir: Path | None = REPO / "dashboard" / "out"   # the static export (gateway/dashboard.py)
+    trace_ui_url: str = "http://localhost:16686"   # Jaeger, as the human's browser reaches it
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -97,4 +99,8 @@ class Settings:
             s.loki_url = v.rstrip("/")
         if v := env.get("AUDIT_CHECKPOINT_EVERY"):
             s.audit_checkpoint_every = int(v)
+        if v := env.get("DASHBOARD_DIR"):
+            s.dashboard_dir = Path(v)
+        if v := env.get("TRACE_UI_URL"):
+            s.trace_ui_url = v.rstrip("/")
         return s

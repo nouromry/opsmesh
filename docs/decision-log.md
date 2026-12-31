@@ -35,7 +35,7 @@ ones keep their name and meaning while `v` is 2.
 | `v` | int | Format version, `2`. |
 | `seq` | int | 1, 2, 3, ... with no gaps: the line's place in the chain. |
 | `time` | string | UTC, ISO 8601 with milliseconds and `Z`. |
-| `event` | string | `mcp`, `a2a`, `card`, `token`, `approval`, `execution`, `kill_switch`, `pin`, `admin`, `http`, `alert`. |
+| `event` | string | `mcp`, `a2a`, `card`, `token`, `approval`, `execution`, `kill_switch`, `pin`, `admin`, `http`, `alert`, `relay`, `policy_setting`, `dashboard` (a refused read of `/api/*`; successful reads are not logged). |
 | `incident_id` | string or null | From the `X-OpsMesh-Incident` header, checked against `_meta` / message metadata. |
 | `agent` | string or null | The caller's name: an agent, a human, or `gateway` when the gateway acts itself. |
 | `principal` | string | `agent`, `human`, `gateway` or `anonymous`. |

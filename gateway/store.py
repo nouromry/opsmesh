@@ -48,6 +48,12 @@ CREATE TABLE IF NOT EXISTS incidents (
     started_by TEXT,
     started_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reports (
+    incident_id TEXT PRIMARY KEY,
+    status      TEXT NOT NULL,
+    finished_at REAL NOT NULL,
+    data        TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -127,6 +133,22 @@ class Store:
             return None
         row = self.db.execute("SELECT started_by FROM incidents WHERE id=?", (incident_id,)).fetchone()
         return row[0] if row else None
+
+    def incidents(self, since: float) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT id, started_by, started_at FROM incidents WHERE started_at>=? "
+                               "ORDER BY started_at DESC", (since,)).fetchall()
+        return [{"id": r[0], "started_by": r[1], "started_at": r[2]} for r in rows]
+
+    # ----- incident reports (what the commander answered; shown by the dashboard, never used for a decision) -----
+
+    def put_report(self, incident_id: str, status: str, data: dict[str, Any], now: float) -> None:
+        self.db.execute("INSERT OR REPLACE INTO reports (incident_id, status, finished_at, data) VALUES (?,?,?,?)",
+                        (incident_id, status, now, _dump(data)))
+
+    def report(self, incident_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT status, finished_at, data FROM reports WHERE incident_id=?",
+                              (incident_id,)).fetchone()
+        return {"status": row[0], "finished_at": row[1], **json.loads(row[2])} if row else None
 
     # ----- small values -----
 

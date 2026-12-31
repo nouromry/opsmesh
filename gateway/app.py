@@ -5,6 +5,8 @@
     POST /a2a/{agent}/                               A2A JSON-RPC
     POST /token                                      agent tokens (gateway/issuer.py)
     GET|POST /kill-switch, GET /decisions, /approvals..., /pins...   humans only
+    /relay/approvals...                              the Slack approvals bot (identity "approval-relay")
+    GET /api/..., /dashboard/                        read-only dashboard, viewer token (gateway/dashboard.py)
 
 For each request: parse the JSON-RPC body strictly, check the routing headers against it
 (header smuggling), authenticate the caller, check its scopes, ask OPA, then forward exactly the
@@ -41,6 +43,7 @@ from gateway.approvers import SLACK_USER, Approvers
 from gateway.audit import AuditSigner, LokiShipper, verify
 from gateway.cards import CardRejected, verify_card
 from gateway.config import Settings, policy_version
+from gateway.dashboard import Dashboard, record_outcome
 from gateway.decisions import DecisionLog, now_iso
 from gateway.issuer import Issuer
 from gateway.keys import GatewayKeys, public_pem
@@ -214,6 +217,7 @@ class Gateway:
         self.cards: dict[str, float] = {}  # agent -> when its card last verified
         self.approvals = Approvals(self.store, clock())
         self._approving = asyncio.Lock()
+        self.dashboard = Dashboard(self)
         self.cross_check()
         self.check_audit()
 
@@ -732,6 +736,9 @@ class Gateway:
                         upstream_error=type(e).__name__)
             return _jsonrpc_error(call.request_id, 502, -32603, f"{agent} is not reachable")
         self.record(call, decision, forwarded=True, status=r.status_code, decision_ms=decision_ms)
+        if r.status_code == 200 and who is not None and who.kind == "human" and call.method == "SendMessage" \
+                and call.peer == "incident-commander":
+            record_outcome(self, call, r.content)   # the dashboard shows it; no decision ever reads it
         return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
 
     # ----- issuer and human endpoints -----
@@ -1192,4 +1199,4 @@ class Gateway:
             yield
             self.close()   # signs the tail of the decision log on a clean shutdown (SIGTERM included)
 
-        return Starlette(routes=[*self.routes(), catch_all], lifespan=lifespan)
+        return Starlette(routes=[*self.routes(), *self.dashboard.routes(), catch_all], lifespan=lifespan)

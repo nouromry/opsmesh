@@ -36,6 +36,7 @@ ASSERTION_TTL_S = 60
 ACCESS_TTL_S = 300
 MAX_ACCESS_TTL_S = 600
 HUMAN_TTL_S = 300
+VIEWER_TTL_S = 8 * 3600   # the dashboard's read-only token (scripts/dashboard.py): reads /api/*, nothing else
 RELAY_ISSUER = "opsmesh-relay"  # the Slack approvals bot (approvals_bot/): forwards decisions, nothing else
 RELAY_TTL_S = 60
 CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
@@ -63,6 +64,13 @@ def human_token(name: str, private_pem: bytes, ttl_s: int = HUMAN_TTL_S, now: fl
     now = int(time.time() if now is None else now)
     return sign(private_pem, name, {"iss": HUMAN_ISSUER, "sub": name, "aud": AUDIENCE, "kind": "human",
                                     "iat": now, "exp": now + ttl_s, "jti": uuid.uuid4().hex})
+
+
+def viewer_token(name: str, private_pem: bytes, ttl_s: int = VIEWER_TTL_S, now: float | None = None) -> str:
+    """Signed with the human's own key, but kind "viewer": the gateway gives it the viewer role only."""
+    now = int(time.time() if now is None else now)
+    return sign(private_pem, name, {"iss": HUMAN_ISSUER, "sub": name, "aud": AUDIENCE, "kind": "viewer",
+                                    "iat": now, "exp": now + min(ttl_s, VIEWER_TTL_S), "jti": uuid.uuid4().hex})
 
 
 def read_key(path: Path) -> bytes:
@@ -192,6 +200,10 @@ class HumanAuth(AuthHook):
 
     def bearer(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {human_token(self.human, self._pem)}"}
+
+    def viewer(self, ttl_s: int = VIEWER_TTL_S) -> str:
+        """A read-only dashboard token (scripts/dashboard.py)."""
+        return viewer_token(self.human, self._pem, ttl_s)
 
     async def headers(self, incident_id: str | None = None) -> dict[str, str]:
         return self.bearer() | ({INCIDENT_HEADER: incident_id} if incident_id else {})

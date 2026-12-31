@@ -12,8 +12,18 @@ from dataclasses import dataclass, field
 
 import jwt
 
-from agents.common.auth import ALG, AUDIENCE, HUMAN_ISSUER, HUMAN_TTL_S, ISSUER, MAX_ACCESS_TTL_S, RELAY_ISSUER, RELAY_TTL_S
-from gateway.registry import HUMAN_ROLES
+from agents.common.auth import (
+    ALG,
+    AUDIENCE,
+    HUMAN_ISSUER,
+    HUMAN_TTL_S,
+    ISSUER,
+    MAX_ACCESS_TTL_S,
+    RELAY_ISSUER,
+    RELAY_TTL_S,
+    VIEWER_TTL_S,
+)
+from gateway.registry import HUMAN_ROLES, VIEWER_ROLES
 
 LEEWAY_S = 10
 REQUIRED = ["iss", "sub", "aud", "iat", "exp", "jti"]
@@ -112,8 +122,13 @@ class Authenticator:
         if key is None:
             raise AuthError("token is signed by an unknown human key")
         claims = decode(token, key, HUMAN_ISSUER, AUDIENCE)
+        if claims["sub"] != kid:
+            raise AuthError("not a human token")
+        if claims.get("kind") == "viewer":   # the dashboard: read-only, up to 8 hours
+            check_times(claims, self.clock(), VIEWER_TTL_S)
+            return Principal("human", kid, roles=VIEWER_ROLES, token_id=claims["jti"])
         check_times(claims, self.clock(), HUMAN_TTL_S)
-        if claims.get("kind") != "human" or claims["sub"] != kid:
+        if claims.get("kind") != "human":
             raise AuthError("not a human token")
         return Principal("human", kid, roles=HUMAN_ROLES, token_id=claims["jti"])
 

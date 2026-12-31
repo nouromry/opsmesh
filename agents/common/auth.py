@@ -121,11 +121,12 @@ class AuthHook:
     """
 
     def __init__(self, name: str | None = None, key_dir: str | Path | None = None, gateway_url: str | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, clock=time.time):
         self.name = name
         self._key_dir = key_dir
         self._gateway_url = gateway_url
         self._transport = transport
+        self._clock = clock
         self._source: TokenSource | None = None
 
     @property
@@ -144,7 +145,8 @@ class AuthHook:
         headers = {INCIDENT_HEADER: incident_id} if incident_id else {}
         if self.governed:
             if self._source is None:
-                self._source = TokenSource(self.name, self.private_key(), f"{self.gateway_url}/token", self._transport)
+                self._source = TokenSource(self.name, self.private_key(), f"{self.gateway_url}/token", self._transport,
+                                           self._clock)
             headers["Authorization"] = f"Bearer {await self._source.token()}"
         return headers
 
@@ -187,23 +189,23 @@ class HumanAuth(AuthHook):
     """A person's credential, for scripts/investigate.py and scripts/approve.py: every call gets a fresh
     short token signed with the person's own key (.keys/humans/<name>.pem). Never given to an agent."""
 
-    def __init__(self, name: str, private_pem: bytes):
-        super().__init__(None)
+    def __init__(self, name: str, private_pem: bytes, clock=time.time):
+        super().__init__(None, clock=clock)
         self.human = name
         self._pem = private_pem
 
     @classmethod
-    def from_keys(cls, name: str | None = None, keys_dir: str | Path | None = None) -> HumanAuth:
+    def from_keys(cls, name: str | None = None, keys_dir: str | Path | None = None, clock=time.time) -> HumanAuth:
         name = name or os.getenv("OPSMESH_HUMAN") or "operator"
         root = Path(keys_dir or os.getenv("OPSMESH_KEYS") or Path(__file__).resolve().parents[2] / ".keys")
-        return cls(name, read_key(root / "humans" / f"{name}.pem"))
+        return cls(name, read_key(root / "humans" / f"{name}.pem"), clock)
 
     def bearer(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {human_token(self.human, self._pem)}"}
+        return {"Authorization": f"Bearer {human_token(self.human, self._pem, now=self._clock())}"}
 
     def viewer(self, ttl_s: int = VIEWER_TTL_S) -> str:
         """A read-only dashboard token (scripts/dashboard.py)."""
-        return viewer_token(self.human, self._pem, ttl_s)
+        return viewer_token(self.human, self._pem, ttl_s, now=self._clock())
 
     async def headers(self, incident_id: str | None = None) -> dict[str, str]:
         return self.bearer() | ({INCIDENT_HEADER: incident_id} if incident_id else {})

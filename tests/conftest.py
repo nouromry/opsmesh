@@ -16,6 +16,16 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """A fresh fake clock for every test (tests/clock.py); the test kit reads it when it builds things."""
+    from tests import clock as fake
+
+    c = fake.Clock()
+    monkeypatch.setattr(fake, "CLOCK", c)
+    return c
+
+
 def opa_binary() -> str | None:
     return os.getenv("OPA_BIN") or shutil.which("opa")
 

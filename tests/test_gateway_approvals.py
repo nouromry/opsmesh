@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import socket
-import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
@@ -21,6 +20,7 @@ from agents.common.llm import FakeLLM, say, use_tools
 from agents.common.loop import Budget
 from agents.common.schema import RootCauseReport
 from gateway.policy import OpaPolicy
+from tests import clock as fake_time
 from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     call_body,
@@ -39,16 +39,6 @@ from tests.gateway_kit import (
 
 pytestmark = [pytest.mark.anyio, pytest.mark.opa]
 ROLLBACK = {"name": "inventory"}
-
-
-class Clock:
-    """Starts at the real time, because human tokens are signed with it."""
-
-    def __init__(self):
-        self.t = time.time()
-
-    def __call__(self) -> float:
-        return self.t
 
 
 @pytest.fixture(scope="module")
@@ -74,11 +64,6 @@ def kube():
 async def router(keydir, kube):
     async with AsyncExitStack() as stack:
         yield await upstreams(stack, keydir, kube)
-
-
-@pytest.fixture
-def clock():
-    return Clock()
 
 
 @pytest.fixture
@@ -377,7 +362,7 @@ async def governed_stack(tmp_path, keys, keydir, kube, opa_url, llms, loki=None)
     base = f"http://127.0.0.1:{port}"
 
     def me(identity):
-        hook = AuthHook(identity.name, key_dir=keydir / "agents" / identity.name, gateway_url=base)
+        hook = AuthHook(identity.name, key_dir=keydir / "agents" / identity.name, gateway_url=base, clock=fake_time.CLOCK)
         return dataclasses.replace(identity, auth=hook)
 
     async with AsyncExitStack() as stack:
@@ -412,7 +397,7 @@ async def governed_stack(tmp_path, keys, keydir, kube, opa_url, llms, loki=None)
 async def run_investigation(base, keydir, incident):
     from scripts.investigate import investigate
 
-    alice = HumanAuth.from_keys("alice", keydir)
+    alice = HumanAuth.from_keys("alice", keydir, clock=fake_time.CLOCK)
     reply = await investigate("HighErrorRate on inventory", 5, f"{base}/a2a/incident-commander/", 60, alice, incident)
     return RootCauseReport.model_validate(reply.data), reply.markdown, alice
 
@@ -443,7 +428,7 @@ async def test_bad_deploy_end_to_end_waits_for_a_human_then_the_gateway_applies(
         assert plan.approval.risk == "high" and writes(kube) == []
         assert f"scripts/approve.py approve {plan.approval.approval_id}" in markdown.replace("\\", "")
 
-        bob = HumanAuth.from_keys("bob", keydir)
+        bob = HumanAuth.from_keys("bob", keydir, clock=fake_time.CLOCK)
         async with httpx.AsyncClient(base_url=base) as http:  # test humans approve, as approve.py does
             shown = (await http.get(f"/approvals/{plan.approval.approval_id}", headers=alice.bearer())).json()
             assert shown["started_by"] == "alice"

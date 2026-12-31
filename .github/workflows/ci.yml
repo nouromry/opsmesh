@@ -19,3 +19,5 @@ jobs:
           opa test policies/ --coverage --threshold 100 > /dev/null
       - run: pip install -e ".[dev]"
       - run: pytest -q   # includes the @opa tests: opa is on PATH now
+      - name: Tests on a stalling clock (no test may depend on machine speed)
+        run: python -m pytest -q -p tests.slow_clock

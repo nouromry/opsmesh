@@ -8,7 +8,6 @@ nothing else, anywhere.
 from __future__ import annotations
 
 import json
-import time
 import uuid
 from contextlib import AsyncExitStack
 
@@ -18,6 +17,7 @@ import pytest
 from agents.common.auth import AUDIENCE, RELAY_ISSUER, RELAY_TTL_S
 from gateway.approvals import Approval
 from gateway.policy import OpaPolicy
+from tests import clock as fake_time
 from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import call_body, client, dry_run, human, make_gateway, make_keys, post_mcp, records, result_of, upstreams
 
@@ -58,7 +58,7 @@ def gw(tmp_path, keydir, router, opa_url):
 
 
 def relay_token(keydir, name="approvals-bot", ttl=RELAY_TTL_S, kid=None, kind="relay") -> str:
-    now = int(time.time())
+    now = int(fake_time.now())
     pem = (keydir / "relays" / name / f"{name}.pem").read_bytes()
     return jwt.encode({"iss": RELAY_ISSUER, "sub": name, "aud": AUDIENCE, "kind": kind, "iat": now, "exp": now + ttl,
                        "jti": uuid.uuid4().hex}, pem, algorithm="ES256", headers={"kid": kid or name})
@@ -187,7 +187,7 @@ async def test_an_expired_approval_cannot_be_approved(gw, keydir, kube):
     async with client(gw) as http:
         approval_id = await hold(http, gw)
         shown = await view(http, keydir, approval_id)
-        gw.approvals.items[approval_id].expires_at = time.time() - 1
+        gw.approvals.items[approval_id].expires_at = gw.clock() - 1
         r = await relay(http, keydir, approval_id, review_hash=shown["review_hash"])
         after = await view(http, keydir, approval_id)
     assert r.status_code == 410 and after["status"] == "expired" and writes(kube) == []
@@ -206,7 +206,7 @@ async def test_a_deny_from_slack_is_final_and_attributed(gw, keydir, kube):
 # ---------- separation of duties and solo mode ----------
 
 async def test_the_human_who_started_the_incident_cannot_approve_alone_until_solo_mode(gw, keydir, kube):
-    gw.store.incident_started("inc-1", "alice", time.time())   # Nour's Slack ID is linked to alice
+    gw.store.incident_started("inc-1", "alice", gw.clock())   # Nour's Slack ID is linked to alice
     async with client(gw) as http:
         approval_id = await hold(http, gw)
         refused = await relay(http, keydir, approval_id)
@@ -238,7 +238,7 @@ async def test_solo_mode_survives_a_restart_and_reaches_opa_again(tmp_path, keyd
     restarted.approvers.path = tmp_path / "approvers.json"
     (tmp_path / "approvers.json").write_text(json.dumps({"slack": {NOUR: {"name": "Nour", "human": "alice",
                                                                           "max_risk": "high"}}}), encoding="utf-8")
-    restarted.store.incident_started("inc-1", "alice", time.time())
+    restarted.store.incident_started("inc-1", "alice", restarted.clock())
     async with client(restarted) as http:
         approval_id = await hold(http, restarted)
         r = await relay(http, keydir, approval_id)
@@ -253,8 +253,8 @@ async def test_more_than_five_relayed_approvals_an_hour_are_refused_with_an_aler
         gw.approvals.items[f"apr-old{i}"] = Approval(
             id=f"apr-old{i}", incident_id=f"inc-o{i}", requested_by="remediation-agent", route="/mcp/k8s",
             tool="restart_deployment", args={"name": "checkout"}, args_hash="h", token_hash="t", diff=[], risk="medium",
-            reasons=[], created_at=time.time(), expires_at=time.time() + 600, status="executed",
-            approved_via="slack", decided_at=time.time() - 60)
+            reasons=[], created_at=gw.clock(), expires_at=gw.clock() + 600, status="executed",
+            approved_via="slack", decided_at=gw.clock() - 60)
     async with client(gw) as http:
         approval_id = await hold(http, gw)
         r = await relay(http, keydir, approval_id)

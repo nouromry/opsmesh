@@ -16,6 +16,7 @@ from agents.common.auth import VIEWER_TTL_S, human_token, viewer_token
 from agents.common.schema import RootCauseReport
 from gateway.dashboard import build_csp, incident_outcome
 from gateway.policy import Decision
+from tests import clock as fake_time
 from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     StubPolicy,
@@ -93,16 +94,16 @@ def pem(keydir, name="alice") -> bytes:
 
 
 def viewer(keydir, name="alice", **kw) -> dict:
-    return {"authorization": f"Bearer {viewer_token(name, pem(keydir, name), **kw)}"}
+    return {"authorization": f"Bearer {viewer_token(name, pem(keydir, name), **({'now': fake_time.now()} | kw))}"}
 
 
 def human(keydir, name="alice") -> dict:
-    return {"authorization": f"Bearer {human_token(name, pem(keydir, name))}"}
+    return {"authorization": f"Bearer {human_token(name, pem(keydir, name), now=fake_time.now())}"}
 
 
 async def investigate(http, keydir, incident="inc-1", who="alice"):
     """A human asks the commander, through the gateway, as investigate.py does."""
-    token = human_token(who, pem(keydir, who))
+    token = human_token(who, pem(keydir, who), now=fake_time.now())
     r = await post_a2a(http, "incident-commander", a2a_body({"alert": "x"}, incident), token, incident)
     assert r.status_code == 200, r.text
     return r
@@ -156,7 +157,7 @@ async def test_a_viewer_token_can_do_nothing_else(gw, keydir):
 
 
 async def test_the_viewer_token_lasts_eight_hours_at_most(gw, keydir):
-    token = viewer_token("alice", pem(keydir), ttl_s=10 * 24 * 3600)
+    token = viewer_token("alice", pem(keydir), ttl_s=10 * 24 * 3600, now=gw.clock())
     claims = jwt.decode(token, options={"verify_signature": False})
     assert claims["exp"] - claims["iat"] == VIEWER_TTL_S == 8 * 3600 and claims["kind"] == "viewer"
     from agents.common.auth import sign

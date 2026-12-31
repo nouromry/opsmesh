@@ -22,6 +22,7 @@ from gateway.policy import Decision
 from mcp_servers.k8s.confirm import ConfirmSigner
 from mcp_servers.k8s.server import build_server as build_k8s
 from mcp_servers.metrics.server import build_server as build_metrics
+from tests import clock as fake_time
 from tests.fake_kube import NOW, FakeKube
 from tests.test_mcp_servers import FakeProm
 
@@ -85,7 +86,7 @@ def signed_agent(keydir: Path, name: str, skills: list[str], url: str | None = N
     async def echo(payload: dict, _text: str) -> AgentOutput:
         return AgentOutput("echo", {"agent": name, "got": payload})
 
-    hook = AuthHook(name, key_dir=keydir / "agents" / name, gateway_url=GATEWAY)
+    hook = AuthHook(name, key_dir=keydir / "agents" / name, gateway_url=GATEWAY, clock=lambda: fake_time.now())
     card = build_card(name, f"{name} for tests", url or f"{GATEWAY}/a2a/{name}",
                       [AgentSkill(id=s, name=s, description=s, tags=["t"]) for s in skills])
     return build_app(card, handler or echo, auth=hook)
@@ -93,7 +94,7 @@ def signed_agent(keydir: Path, name: str, skills: list[str], url: str | None = N
 
 async def upstreams(stack: AsyncExitStack, keydir: Path, kube: FakeKube | None = None, extra: dict | None = None):
     kube = kube or FakeKube.shop()
-    signer = ConfirmSigner(b"k" * 32)
+    signer = ConfirmSigner(b"k" * 32, clock=lambda: fake_time.now())
     apps = {
         "metrics-mcp:8101": await start(stack, mcp_app(build_metrics(FakeProm()))),
         "k8s-mcp:8103": await start(stack, mcp_app(build_k8s(kube, None, read_only=True, clock=lambda: NOW))),
@@ -109,9 +110,8 @@ def make_gateway(tmp: Path, keys: GatewayKeys, policy, router: HostRouter | None
                  kill_file: Path | None = None, clock=None, pins: PinStore | None = None) -> Gateway:
     settings = Settings(mode=mode, key_dir=tmp, data_dir=tmp / "data", policy_dir=tmp / "no-policies",
                         public_urls=[GATEWAY, "http://localhost:8300"], kill_switch_file=kill_file)
-    kwargs = {"clock": clock} if clock else {}
     return Gateway(settings, keys, policy, router, pins=pins or real_pins(settings.data_dir), log_stream=io.StringIO(),
-                   **kwargs)
+                   clock=clock or fake_time.CLOCK)   # the test's fake clock (tests/clock.py) unless it brings one
 
 
 def client(gateway: Gateway) -> httpx.AsyncClient:
@@ -176,7 +176,7 @@ async def post_a2a(http: httpx.AsyncClient, agent: str, body: dict, token: str |
 
 
 def human(keydir: Path, name: str = "alice") -> str:
-    return human_token(name, (keydir / "humans" / f"{name}.pem").read_bytes())
+    return human_token(name, (keydir / "humans" / f"{name}.pem").read_bytes(), now=fake_time.now())
 
 
 def records(gateway: Gateway) -> list[dict]:

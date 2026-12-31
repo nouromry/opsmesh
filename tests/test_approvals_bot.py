@@ -3,8 +3,9 @@
 The bot runs as it does in its pod: its own relay key, sync HTTP to the gateway. Its calls run in a
 worker thread, and its transport hops back into the test's event loop where the gateway runs.
 
-Time is a fake clock shared by the gateway and the bot's relay tokens: it moves only when a test
-moves it, so a slow or paused machine cannot expire a token, a dry-run or an approval mid-test.
+Time is the test's fake clock (tests/clock.py), shared by the gateway, k8s-mcp's dry-runs and the
+bot's relay tokens: it moves only when a test moves it, so a slow or paused machine cannot expire a
+token, a dry-run or an approval mid-test.
 """
 
 from __future__ import annotations
@@ -28,19 +29,6 @@ from tests.gateway_kit import GATEWAY, call_body, dry_run, make_gateway, make_ke
 pytestmark = [pytest.mark.anyio, pytest.mark.opa]
 NOUR, BOB, STRANGER = "U0NOUR", "U0BOB", "U0STRANGER"
 CHANNEL = "C0APPROVALS"
-
-
-class Clock:
-    """Starts at a fixed time (tokens carry it as iat/exp) and moves only when told to."""
-
-    def __init__(self, start: float = 1_800_000_000.0):
-        self.t = start
-
-    def __call__(self) -> float:
-        return self.t
-
-    def advance(self, seconds: float) -> None:
-        self.t += seconds
 
 
 class FakeSlack:
@@ -115,11 +103,6 @@ def kube():
 async def router(keydir, kube):
     async with AsyncExitStack() as stack:
         yield await upstreams(stack, keydir, kube)
-
-
-@pytest.fixture
-def clock():
-    return Clock()
 
 
 @pytest.fixture

@@ -15,6 +15,7 @@ from gateway.app import MCP_PROTOCOL_VERSION
 from gateway.config import UnsafeModeRefused, governance_mode
 from gateway.decisions import fingerprint
 from gateway.policy import Decision, OpaPolicy
+from tests import clock as fake_time
 from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     StubPolicy,
@@ -387,7 +388,7 @@ async def test_token_endpoint_issues_and_logs(gw, keydir):
     from agents.common.auth import CLIENT_ASSERTION_TYPE, client_assertion
     key = (keydir / "agents" / "logs-agent" / "logs-agent.pem").read_bytes()
     form = {"grant_type": "client_credentials", "client_assertion_type": CLIENT_ASSERTION_TYPE,
-            "client_assertion": client_assertion("logs-agent", key)}
+            "client_assertion": client_assertion("logs-agent", key, now=gw.clock())}
     async with client(gw) as http:
         ok = await http.post("/token", data=form)
         replay = await http.post("/token", data=form)
@@ -429,13 +430,14 @@ async def test_real_mcp_and_a2a_clients_work_through_the_gateway(tmp_path, keys,
     try:
         while not server.started:
             await asyncio.sleep(0.05)
-        metrics = AuthHook("metrics-agent", key_dir=keydir / "agents" / "metrics-agent", gateway_url=base)
+        metrics = AuthHook("metrics-agent", key_dir=keydir / "agents" / "metrics-agent", gateway_url=base, clock=gw.clock)
         async with Client(f"{base}/mcp/metrics", auth=metrics.mcp_auth("inc-7")) as mcp:
             tools = (await mcp.list_tools()).tools
             result = await mcp.call_tool("list_services", {}, meta={"opsmesh/incident_id": "inc-7"})
         assert {t.name for t in tools} >= {"list_services", "query_promql"} and not result.is_error
 
-        commander = AuthHook("incident-commander", key_dir=keydir / "agents" / "incident-commander", gateway_url=base)
+        commander = AuthHook("incident-commander", key_dir=keydir / "agents" / "incident-commander", gateway_url=base,
+                             clock=gw.clock)
         router.apps["metrics-agent:8202"] = httpx.ASGITransport(
             app=signed_agent(keydir, "metrics-agent", ["investigate-metrics"], url=f"{base}/a2a/metrics-agent"))
         async with httpx.AsyncClient() as http:

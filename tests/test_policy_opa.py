@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from contextlib import AsyncExitStack
 
 import jwt
@@ -14,6 +13,7 @@ from agents.common.auth import AUDIENCE, ISSUER
 from gateway.app import Call
 from gateway.policy import Decision, OpaPolicy
 from tests.conftest import POLICIES, opa_binary
+from tests import clock as fake_time
 from tests.fake_kube import FakeKube, bad_deploy
 from tests.gateway_kit import (
     a2a_body,
@@ -63,7 +63,7 @@ def token(gw, agent, scopes=None):
     """A genuine issuer token; `scopes` overrides the registry (to reach the policy past the scope precheck)."""
     if scopes is None:
         return gw.issuer.mint(agent)
-    now = int(time.time())
+    now = int(gw.clock())
     claims = {"iss": ISSUER, "sub": agent, "aud": AUDIENCE, "kind": "agent", "iat": now, "exp": now + 300,
               "jti": f"t{now}", "scope": " ".join(scopes)}
     return jwt.encode(claims, gw.keys.issuer_private, algorithm="ES256")

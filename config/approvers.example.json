@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to config/approvers.json (ignored by git). Key: Slack member ID (profile > Copy member ID). human: your CLI key name (.keys/humans/<human>.pem), for separation of duties. max_risk: low, medium or high.",
+  "slack": {
+    "U0123ABCDEF": {"name": "Your Name", "human": "operator", "max_risk": "high"}
+  }
+}

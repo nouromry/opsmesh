@@ -271,6 +271,25 @@ def test_deny_sends_the_reason():
     assert json.loads(sent[-1][2]) == {"reason": "not during the sale"}
 
 
+def test_separation_of_duties_switch_is_a_signed_human_request(capsys):
+    import json
+
+    import httpx
+
+    from scripts.approve import Gateway, run
+
+    sent = []
+
+    def handle(request):
+        sent.append((request.method, request.url.path, request.content, request.headers.get("authorization", "")))
+        return httpx.Response(200, json={"runtime": {"separation_of_duties": False}})
+
+    gw = Gateway(human_auth(), "http://gw", httpx.MockTransport(handle))
+    assert run(approve_args("separation-of-duties", state="off"), gw) == 0
+    assert sent[-1][:2] == ("POST", "/policy/settings") and json.loads(sent[-1][2]) == {"separation_of_duties": False}
+    assert sent[-1][3].startswith("Bearer ") and "off (solo mode)" in capsys.readouterr().out
+
+
 def test_run_all_refuses_unknown_agents(monkeypatch):
     import agents.run_all as run_all
 

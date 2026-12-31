@@ -31,10 +31,13 @@ class Decision:
 class Policy(Protocol):
     async def decide(self, input: dict[str, Any]) -> Decision: ...
 
+    async def set_data(self, path: str, value: Any) -> bool: ...
+
 
 class OpaPolicy:
     def __init__(self, url: str, transport: httpx.AsyncBaseTransport | None = None, timeout_s: float = 2.0):
-        self.url = url.rstrip("/") + DECISION_PATH
+        self.base = url.rstrip("/")
+        self.url = self.base + DECISION_PATH
         self.http = httpx.AsyncClient(transport=transport, timeout=timeout_s)
 
     async def decide(self, input: dict[str, Any]) -> Decision:
@@ -45,6 +48,14 @@ class OpaPolicy:
         except (httpx.HTTPError, ValueError) as e:
             return Decision.deny(f"policy engine unavailable ({type(e).__name__}); failing closed", risk="high", error=True)
         return parse(result)
+
+    async def set_data(self, path: str, value: Any) -> bool:
+        """Runtime policy data (PUT /v1/data/<path>): settings a human changed. False if OPA refused."""
+        try:
+            r = await self.http.put(f"{self.base}/v1/data/{path}", json=value)
+            return r.status_code == 204
+        except httpx.HTTPError:
+            return False
 
     async def aclose(self) -> None:
         await self.http.aclose()

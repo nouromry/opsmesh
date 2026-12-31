@@ -31,7 +31,7 @@ ROUTE_TOOLS = {route: sorted(tools) for route, tools in PinStore.load(PINS).rout
 
 
 def make_keys(root: Path) -> GatewayKeys:
-    ensure_keys(root, sorted(ALL), ["alice"])
+    ensure_keys(root, sorted(ALL), ["alice", "bob"])
     return GatewayKeys.load(root / "gateway")
 
 
@@ -49,6 +49,10 @@ class StubPolicy:
     async def decide(self, input: dict[str, Any]) -> Decision:
         self.inputs.append(input)
         return self.rule(input)
+
+    async def set_data(self, path: str, value: Any) -> bool:
+        self.data = {path: value}
+        return True
 
 
 class HostRouter(httpx.AsyncBaseTransport):

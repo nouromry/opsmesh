@@ -9,3 +9,4 @@ dist/
 .cluster-paused
 eval_results.json
 .keys/
+config/approvers.json

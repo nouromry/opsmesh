@@ -9,6 +9,8 @@ Layout of the key directory (default .keys/):
     gateway/human-<name>.pub.pem        each human's public key       -> gateway
     agents/<name>/<name>.pem            each agent's private key      -> that agent only
     humans/<name>.pem                   a human's private key         -> stays on that person's machine
+    relays/<name>/<name>.pem            the approvals bot's key       -> that bot only
+    gateway/relay-<name>.pub.pem        its public key                -> gateway
 
 The gateway directory is mounted into the gateway as one Secret; each agents/<name>/ directory is
 its own Secret, so a pod only ever holds the keys of the agents it runs.
@@ -42,7 +44,7 @@ def _write(path: Path, data: bytes, private: bool) -> None:
         os.chmod(path, 0o600)
 
 
-def ensure_keys(root: Path, agents: list[str], humans: list[str]) -> list[str]:
+def ensure_keys(root: Path, agents: list[str], humans: list[str], relays: tuple[str, ...] = ("approvals-bot",)) -> list[str]:
     """Create every missing key; never overwrite one. Returns the files it created."""
     created: list[str] = []
 
@@ -64,6 +66,8 @@ def ensure_keys(root: Path, agents: list[str], humans: list[str]) -> list[str]:
         pair(root / "agents" / name / f"{name}.pem", root / "gateway" / f"agent-{name}.pub.pem")
     for name in humans:
         pair(root / "humans" / f"{name}.pem", root / "gateway" / f"human-{name}.pub.pem")
+    for name in relays:
+        pair(root / "relays" / name / f"{name}.pem", root / "gateway" / f"relay-{name}.pub.pem")
     return created
 
 
@@ -79,10 +83,11 @@ def install_runtime_keys(root: Path, dest: Path, uid: int, gid: int) -> list[str
     copies: list[tuple[Path, Path, int]] = []
     for path in sorted((root / "gateway").glob("*.pem")):
         copies.append((path, dest / "gateway" / path.name, 0o400 if not path.name.endswith(".pub.pem") else 0o444))
-    for agent_dir in sorted(p for p in (root / "agents").glob("*") if p.is_dir()):
-        for path in sorted(agent_dir.glob("*.pem")):
-            copies.append((path, dest / "agents" / agent_dir.name / path.name, 0o400))
-    directories = {dest, dest / "gateway", dest / "agents", *(d.parent for _, d, _ in copies)}
+    for kind in ("agents", "relays"):
+        for own_dir in sorted(p for p in (root / kind).glob("*") if p.is_dir()):
+            for path in sorted(own_dir.glob("*.pem")):
+                copies.append((path, dest / kind / own_dir.name / path.name, 0o400))
+    directories = {dest, dest / "gateway", dest / "agents", dest / "relays", *(d.parent for _, d, _ in copies)}
     for directory in directories:
         if directory.exists():
             os.chmod(directory, 0o700)   # reopen what the last run closed (root does not need it)
@@ -116,6 +121,7 @@ class GatewayKeys:
     issuer_private: bytes
     agents: dict[str, bytes] = field(default_factory=dict)  # name -> public PEM
     humans: dict[str, bytes] = field(default_factory=dict)
+    relays: dict[str, bytes] = field(default_factory=dict)
     audit_private: bytes = b""  # signs the decision log's checkpoints (gateway/audit.py)
 
     @property
@@ -138,4 +144,6 @@ class GatewayKeys:
                 keys.agents[name] = path.read_bytes()
             elif kind == "human":
                 keys.humans[name] = path.read_bytes()
+            elif kind == "relay":
+                keys.relays[name] = path.read_bytes()
         return keys

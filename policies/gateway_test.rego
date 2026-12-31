@@ -294,3 +294,113 @@ test_missing_fields_are_denied if {
 	decision.decision == "deny" with input as object.remove(read_call, ["principal"])
 	decision.decision == "deny" with input as object.remove(read_call, ["counters"])
 }
+
+# ---------- approvals: who may decide (CLI human or Slack relay) ----------
+
+slack_bob := {"via": "slack", "id": "slack:U0BOB", "human": "bob", "on_allow_list": true, "max_risk": "high"}
+
+decide(verb, principal, approver, pending) := object.union(read_call, {
+	"agent": approver.id, "principal": principal, "scopes": [], "roles": [],
+	"protocol": "approval", "route": "/mcp/k8s", "method": verb, "tool": "rollback_deployment",
+	"approver": approver, "approval": pending, "namespace": "shop", "deployment": "inventory",
+	"counters": object.union(counters, {"relay_approvals_last_hour": 0}),
+})
+
+rollback_pending := {"id": "apr-1", "risk": "high", "tool": "rollback_deployment", "started_by": "alice", "confirmed_target": true}
+
+relayed(approver, pending) := decide("approve", "relay", approver, pending)
+
+test_an_allow_listed_slack_user_may_approve if {
+	d := decision with input as relayed(slack_bob, rollback_pending)
+	d.decision == "allow"
+	d.risk == "high"
+	has_reason(d, "slack:U0BOB may approve this high-risk change")
+}
+
+test_a_slack_user_not_on_the_allow_list_is_denied if {
+	d := decision with input as relayed(object.union(slack_bob, {"on_allow_list": false}), rollback_pending)
+	has_reason(d, "slack:U0BOB is not on the gateway's approver allow-list")
+}
+
+test_a_slack_user_may_not_approve_above_their_max_risk if {
+	d := decision with input as relayed(object.union(slack_bob, {"max_risk": "medium"}), rollback_pending)
+	has_reason(d, "may approve up to medium risk; this change is high")
+}
+
+test_high_risk_from_slack_needs_the_typed_confirmation if {
+	d := decision with input as relayed(slack_bob, object.union(rollback_pending, {"confirmed_target": false}))
+	has_reason(d, "needs the deployment name typed to confirm")
+}
+
+test_medium_risk_from_slack_needs_no_typed_confirmation if {
+	d := decision with input as relayed(slack_bob, {"id": "apr-1", "risk": "medium", "started_by": "alice"})
+	d.decision == "allow"
+}
+
+test_the_human_who_started_the_incident_cannot_approve_high_risk if {
+	d := decision with input as relayed(object.union(slack_bob, {"human": "alice"}), rollback_pending)
+	d.decision == "deny"
+	has_reason(d, "separation of duties: alice started incident inc-1, so another person must approve")
+}
+
+test_separation_of_duties_also_applies_to_the_cli if {
+	cli := {"via": "cli", "id": "alice", "human": "alice", "on_allow_list": true, "max_risk": "high"}
+	d := decision with input as object.union(decide("approve", "human", cli, rollback_pending), {"roles": ["approve"]})
+	has_reason(d, "separation of duties")
+}
+
+test_separation_of_duties_can_be_turned_off_at_runtime if {
+	req := relayed(object.union(slack_bob, {"human": "alice"}), rollback_pending)
+	d := decision with input as req with data.opsmesh_runtime.approvals.separation_of_duties as false
+	d.decision == "allow"
+}
+
+test_an_unlinked_slack_user_cannot_pass_separation_of_duties if {
+	d := decision with input as relayed(object.union(slack_bob, {"human": null}), rollback_pending)
+	has_reason(d, "not linked to a human identity")
+}
+
+test_the_starter_may_still_deny if {
+	d := decision with input as decide("deny", "relay", object.union(slack_bob, {"human": "alice"}), rollback_pending)
+	d.decision == "allow"
+	has_reason(d, "may deny a pending change")
+}
+
+test_relayed_approvals_are_rate_limited if {
+	req := relayed(slack_bob, rollback_pending)
+	d := decision with input as object.union(req, {"counters": object.union(counters, {"relay_approvals_last_hour": 5})})
+	has_reason(d, "relay rate limit: 5 approvals came from Slack in the last hour; the limit is 5")
+}
+
+test_a_relay_without_its_counter_fails_closed if {
+	req := object.remove(relayed(slack_bob, rollback_pending), ["counters"])
+	d := decision with input as object.union(req, {"counters": counters})
+	has_reason(d, "no relay counter")
+}
+
+test_an_agent_can_never_decide_an_approval if {
+	d := decision with input as object.union(decide("approve", "agent", slack_bob, rollback_pending), {"agent": "remediation-agent"})
+	has_reason(d, "only a human or the approval relay may decide")
+}
+
+test_a_human_without_the_approve_role_is_denied if {
+	cli := {"via": "cli", "id": "carol", "human": "carol", "on_allow_list": true, "max_risk": "high"}
+	d := decision with input as object.union(decide("approve", "human", cli, rollback_pending), {"roles": ["investigate"]})
+	has_reason(d, "carol has no approve role")
+}
+
+test_unknown_approval_actions_are_denied if {
+	d := decision with input as decide("escalate", "relay", slack_bob, rollback_pending)
+	has_reason(d, "approval action escalate is not allowed")
+}
+
+test_read_only_kill_switch_blocks_approving if {
+	d := decision with input as object.union(relayed(slack_bob, rollback_pending), {"kill_switch": "read-only"})
+	has_reason(d, "kill switch is on (read-only)")
+}
+
+test_a_relay_token_reaches_no_tool if {
+	req := object.union(read_call, {"principal": "relay", "agent": "approvals-bot", "scopes": []})
+	d := decision with input as req
+	d.decision == "deny"
+}

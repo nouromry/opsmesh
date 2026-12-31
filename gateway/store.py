@@ -5,7 +5,8 @@ named volume in docker compose), next to the decision log.
                 once the approval is final)
     dry_runs    the dry-runs the gateway relayed, by confirm-token hash, until they expire
     counters    budgets and blast radius: (kind, key) -> value, and when it last changed
-    state       small values: the kill switch's API mode, the audit head
+    state       incidents   who started each incident (separation of duties), and when
+    state       small values: the kill switch's API mode, the audit head, policy settings
 
 The decision log stays the record of what happened, and the counters are still rebuilt from it on
 start: the gateway compares both and raises an alert if they disagree (gateway/app.py).
@@ -41,6 +42,11 @@ CREATE TABLE IF NOT EXISTS counters (
     value      REAL NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS incidents (
+    id         TEXT PRIMARY KEY,
+    started_by TEXT,
+    started_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
@@ -108,6 +114,19 @@ class Store:
 
     def counters(self, since: float) -> list[tuple[str, str, float]]:
         return list(self.db.execute("SELECT kind, key, value FROM counters WHERE updated_at >= ?", (since,)))
+
+    # ----- incidents -----
+
+    def incident_started(self, incident_id: str, human: str, now: float) -> None:
+        """The first human to message the commander for this incident started it; later ones do not count."""
+        self.db.execute("INSERT OR IGNORE INTO incidents (id, started_by, started_at) VALUES (?,?,?)",
+                        (incident_id, human, now))
+
+    def started_by(self, incident_id: str | None) -> str | None:
+        if not incident_id:
+            return None
+        row = self.db.execute("SELECT started_by FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        return row[0] if row else None
 
     # ----- small values -----
 

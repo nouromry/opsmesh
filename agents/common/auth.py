@@ -36,6 +36,8 @@ ASSERTION_TTL_S = 60
 ACCESS_TTL_S = 300
 MAX_ACCESS_TTL_S = 600
 HUMAN_TTL_S = 300
+RELAY_ISSUER = "opsmesh-relay"  # the Slack approvals bot (approvals_bot/): forwards decisions, nothing else
+RELAY_TTL_S = 60
 CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 INCIDENT_HEADER = "X-OpsMesh-Incident"

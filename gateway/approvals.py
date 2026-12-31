@@ -94,6 +94,21 @@ class Approval:
     message: str = ""
     result: dict[str, Any] | None = None
     request: dict[str, Any] = field(default_factory=dict, repr=False)  # with the confirm token; never shown
+    started_by: str | None = None       # the human who started the incident (separation of duties)
+    approved_via: str | None = None     # "cli" or "slack"
+    decided_by_name: str | None = None  # from the gateway's allow-list for Slack users
+    slack_display_name: str | None = None   # as the relay reported it (not trusted, only recorded)
+    slack: dict[str, Any] | None = None     # where the bot posted it: {channel, ts, shown_status}
+
+    @property
+    def target(self) -> str:
+        return f"{normalized_args(self.args).get('namespace')}/{self.args.get('name')}"
+
+    @property
+    def review_hash(self) -> str:
+        """What a Slack approver saw: this approval, this tool, these arguments, this diff."""
+        return _sha({"id": self.id, "route": self.route, "tool": self.tool, "args": normalized_args(self.args),
+                     "diff": self.diff})
 
     def public(self) -> dict[str, Any]:
         return {
@@ -102,7 +117,23 @@ class Approval:
             "diff": self.diff, "risk": self.risk, "reasons": self.reasons, "created_at": now_iso(self.created_at),
             "expires_at": now_iso(self.expires_at), "decided_by": self.decided_by,
             "decided_at": now_iso(self.decided_at) if self.decided_at else None, "message": self.message,
-            "result": self.result,
+            "result": self.result, "started_by": self.started_by, "approved_via": self.approved_via,
+            "decided_by_name": self.decided_by_name, "review_hash": self.review_hash,
+        }
+
+    def relay_view(self, confirm_risks: tuple[str, ...] = ("high",)) -> dict[str, Any]:
+        """Only what the Slack message shows, plus review_hash. Never the stored request, the
+        confirm token or its hash: the bot cannot replay or rebuild the change."""
+        return {
+            "id": self.id, "status": self.status, "incident_id": self.incident_id, "requested_by": self.requested_by,
+            "tool": self.tool, "target": self.target, "args": normalized_args(self.args), "risk": self.risk,
+            "reasons": self.reasons, "diff": self.diff, "created_at": now_iso(self.created_at),
+            "expires_at": now_iso(self.expires_at), "review_hash": self.review_hash,
+            "confirm_required": self.risk in confirm_risks, "confirm_text": self.args.get("name"),
+            "decided_by": self.decided_by, "decided_by_name": self.decided_by_name, "message": self.message,
+            "result": {k: self.result.get(k) for k in ("target", "mode", "summary") if k in self.result}
+            if self.result else None,
+            "slack": self.slack,
         }
 
 
@@ -128,12 +159,13 @@ class Approvals:
 
     def create(self, *, incident_id: str | None, agent: str, route: str, tool: str, args: dict[str, Any],
                token: str, dry: DryRun, risk: str, reasons: list[str], request: dict[str, Any], now: float,
-               ttl_s: int) -> Approval:
+               ttl_s: int, started_by: str | None = None) -> Approval:
         approval = Approval(
             id=f"apr-{uuid.uuid4().hex[:12]}", incident_id=incident_id, requested_by=agent, route=route, tool=tool,
             args={k: v for k, v in args.items() if k != "confirm_token"}, args_hash=dry.args_hash,
             token_hash=token_hash(token), diff=dry.diff, risk=risk, reasons=reasons, created_at=now,
             expires_at=min(dry.expires_at, now + ttl_s), replicas_before=dry.replicas_before, request=request,
+            started_by=started_by,
         )
         self.items[approval.id] = approval
         self.save(approval)

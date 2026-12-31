@@ -102,10 +102,12 @@ services:
       OPA_URL: http://127.0.0.1:8181
       GATEWAY_PUBLIC_URLS: http://gateway:8300,http://localhost:8300
       LOKI_URL: http://loki:3100   # a copy of the decision log and its signed checkpoints
+      APPROVERS_FILE: /etc/opsmesh/config/approvers.json   # the Slack allow-list: the gateway's, not the bot's
     volumes:
       - {type: volume, source: runtime-keys, target: /run/opsmesh/gateway, read_only: true,
          volume: {subpath: gateway}}   # public keys and the issuer key only
       - ./policies:/policies:ro
+      - ./config:/etc/opsmesh/config:ro   # config/approvers.json (ignored by git)
       - gateway-data:/data   # decision log: counters survive a restart
     networks: [default, agents]
     ports: ["127.0.0.1:8300:8300"]

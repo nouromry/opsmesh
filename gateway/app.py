@@ -34,7 +34,9 @@ from agents.common.auth import INCIDENT_HEADER, INCIDENT_META
 from agents.common.schema import INCIDENT_ID
 from agents.identities import ALL as IDENTITIES
 from agents.identities import K8S_WRITE_TOOLS
+from gateway.approvals import FINAL as FINAL_STATUSES
 from gateway.approvals import Approval, Approvals, DryRun, args_hash
+from gateway.approvers import SLACK_USER, Approvers
 from gateway.audit import AuditSigner, LokiShipper, verify
 from gateway.cards import CardRejected, verify_card
 from gateway.config import Settings, policy_version
@@ -60,6 +62,8 @@ K8S_ROUTES = ("k8s", "k8s-read")
 SINGLE_HEADERS = ("mcp-protocol-version", "mcp-method", "mcp-name", "a2a-version", "authorization",
                   INCIDENT_HEADER.lower(), "content-type")
 CARD_TTL_S = 300
+SLACK_CHANNEL = re.compile(r"[CGD][A-Z0-9]{2,20}")
+SLACK_TS = re.compile(r"\d{9,11}\.\d{6}")
 _INCIDENT = re.compile(INCIDENT_ID)
 
 
@@ -153,6 +157,15 @@ def check_incident(headers: dict[str, str], in_body: Any) -> str | None:
     return incident
 
 
+def confirm_risks(policy_dir) -> tuple[str, ...]:
+    """Which risks need the deployment name typed in Slack: the same data.json OPA loads."""
+    try:
+        data = json.loads((policy_dir / "data.json").read_text(encoding="utf-8"))
+        return tuple(data["governance"]["approvals"]["confirm_target_risks"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ("low", "medium", "high")   # unknown: ask for it on everything (OPA enforces it anyway)
+
+
 def _jsonrpc_error(request_id: Any, status: int, code: int, message: str, data: Any = None) -> JSONResponse:
     error = {"code": code, "message": message} | ({"data": data} if data is not None else {})
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error}, status_code=status)
@@ -179,7 +192,9 @@ class Gateway:
         self.pins = pins or PinStore()
         self.route_tools = self.pins.route_tools()
         self.issuer = Issuer(keys.issuer_private, keys.agents, lambda a: scopes_for(a, self.route_tools), clock=clock)
-        self.auth = Authenticator(keys.issuer_public, keys.humans, frozenset(IDENTITIES), clock)
+        self.auth = Authenticator(keys.issuer_public, keys.humans, frozenset(IDENTITIES), clock, keys.relays)
+        self.approvers = Approvers(settings.approvers_file)
+        self.relay_confirm_risks = confirm_risks(settings.policy_dir)
         self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream, AuditSigner(keys.audit_private),
                                settings.audit_checkpoint_every,
                                LokiShipper(settings.loki_url) if settings.loki_url else None, clock)
@@ -440,7 +455,8 @@ class Gateway:
         approval = self.approvals.create(
             incident_id=call.incident, agent=call.principal.name, route=call.route, tool=call.tool or "",
             args=call.args, token=str(call.args["confirm_token"]), dry=dry, risk=decision.risk,
-            reasons=decision.reasons, request=call.body, now=self.clock(), ttl_s=self.s.approval_ttl_s)
+            reasons=decision.reasons, request=call.body, now=self.clock(), ttl_s=self.s.approval_ttl_s,
+            started_by=self.store.started_by(call.incident))
         self.record(call, decision, forwarded=False, status=202, decision_ms=decision_ms, approval_id=approval.id,
                     requested_by=call.principal.name)
         detail = {"decision": "require_approval", "approval_id": approval.id, "expires_at": now_iso(approval.expires_at),
@@ -643,6 +659,10 @@ class Gateway:
         if self.enforced(decision):
             self.record(call, decision, forwarded=False, status=403, decision_ms=decision_ms)
             return self.denial(call, decision)
+        who = call.principal
+        if who is not None and who.kind == "human" and call.method == "SendMessage" and call.incident \
+                and call.peer in HUMAN_A2A_PEERS:
+            self.store.incident_started(call.incident, who.name, self.clock())   # for separation of duties
         headers = {"content-type": "application/json", "a2a-version": A2A_VERSION,
                    "x-opsmesh-caller": call.principal.name if call.principal else "-"}
         if call.incident:
@@ -781,7 +801,7 @@ class Gateway:
         return JSONResponse(approval.public())
 
     async def approval_decide(self, request: Request) -> Response:
-        """POST /approvals/{id}/approve {"args_hash"} or /deny {"reason"}. Approve sends the stored request."""
+        """POST /approvals/{id}/approve {"args_hash"} or /deny {"reason"}, by a human with their own key."""
         verb = request.path_params["verb"]
         call = Call("approval", "/approvals", method=verb)
         if verb not in ("approve", "deny"):
@@ -789,46 +809,209 @@ class Gateway:
         async with self._approving:  # one decision at a time: an approval can never run twice
             try:
                 human = self.human(request, "approve", call)
-                approval = self.approvals.get(request.path_params["id"], self.clock())
-                if approval is None:
-                    raise Rejected(404, "no such approval")
-                call.route, call.tool, call.args, call.incident = approval.route, approval.tool, approval.args, approval.incident_id
-                if approval.status != "pending":
-                    raise Rejected(410 if approval.status == "expired" else 409, f"the approval is {approval.status}")
+                approval = self.pending_approval(request.path_params["id"], call)
                 payload = json.loads(await self.body(request) or b"{}")
                 payload = payload if isinstance(payload, dict) else {}
+                if verb == "approve" and payload.get("args_hash") != approval.args_hash:
+                    raise Rejected(409, "args_hash does not match this approval: approve exactly what you reviewed")
             except Rejected as e:
-                self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval")
+                self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval",
+                            **({"approval_id": request.path_params["id"]}))
                 return JSONResponse({"error": e.reason}, status_code=e.status)
             except ValueError:
                 return JSONResponse({"error": "the body must be JSON"}, status_code=400)
-            fields = {"approval_id": approval.id, "requested_by": approval.requested_by}
-            if verb == "deny":
-                reason = str(payload.get("reason") or "no reason given")[:500]
-                self.approvals.finish(approval, "denied", f"denied by {human.name}: {reason}", decided_by=human.name,
-                                      decided_at=self.clock())
-                self.record(call, Decision.deny(approval.message, risk=approval.risk), forwarded=False, status=200,
-                            event="approval", denied_by=human.name, **fields)
-                return JSONResponse(approval.public())
-            if payload.get("args_hash") != approval.args_hash:
-                reason = "args_hash does not match this approval: approve exactly what you reviewed"
-                self.record(call, Decision.deny(reason), forwarded=False, status=409, event="approval", **fields)
-                return JSONResponse({"error": reason}, status_code=409)
-            approval.decided_by, approval.decided_at = human.name, self.clock()
-            if not self.approvals.begin(approval):  # on disk: pending -> executing, exactly once
-                return JSONResponse({"error": f"the approval is {approval.status}"}, status_code=409)
-            self.record(call, Decision("allow", [f"approved by {human.name}"], approval.risk), forwarded=False,
-                        status=200, event="approval", approved_by=human.name, **fields)
+            approver = {"via": "cli", "id": human.name, "human": human.name, "name": human.name,
+                        "on_allow_list": True, "max_risk": "high"}
+            return await self.settle(call, approval, verb, approver, str(payload.get("reason") or ""))
+
+    def pending_approval(self, approval_id: str, call: Call) -> Approval:
+        approval = self.approvals.get(approval_id, self.clock())
+        if approval is None:
+            raise Rejected(404, "no such approval")
+        call.route, call.tool, call.args, call.incident = approval.route, approval.tool, approval.args, approval.incident_id
+        if approval.status != "pending":
+            by = f" by {approval.decided_by_name or approval.decided_by}" if approval.decided_by else ""
+            raise Rejected(410 if approval.status == "expired" else 409, f"the approval is {approval.status}{by}")
+        return approval
+
+    def relay_approvals_last_hour(self) -> int:
+        since = self.clock() - 3600
+        return sum(1 for a in self.approvals.items.values() if a.approved_via == "slack" and a.decided_at
+                   and a.decided_at >= since and a.status in ("executing", "executed", "failed", "unknown"))
+
+    async def push_policy_settings(self) -> bool:
+        """Runtime policy data, from SQLite to OPA, before every approval decision: an OPA restart
+        cannot silently bring back an old setting."""
+        if self.s.mode == "off":
+            return True
+        return await self.policy.set_data("opsmesh_runtime", {"approvals": self.policy_settings()})
+
+    def policy_settings(self) -> dict[str, Any]:
+        return self.store.get("policy_settings") or {}
+
+    async def settle(self, call: Call, approval: Approval, verb: str, approver: dict[str, Any], reason: str = "",
+                     confirmed_target: bool = False, display_name: str | None = None) -> Response:
+        """The policy decides whether this person may decide this change; then deny it, or run it once."""
+        fields: dict[str, Any] = {"approval_id": approval.id, "requested_by": approval.requested_by,
+                                  "approver": approver["id"], "approved_via": approver["via"]}
+        if approver["via"] == "slack":
+            fields |= {"approver_name": approver.get("name"), "slack_display_name": display_name,
+                       "relayed_by": call.principal.name if call.principal else None}
+        pending = {"id": approval.id, "risk": approval.risk, "tool": approval.tool, "started_by": approval.started_by,
+                   "confirmed_target": confirmed_target}
+        policy_in = self.policy_input(call, {"approver": {k: v for k, v in approver.items() if k != "name"},
+                                             "approval": pending})
+        policy_in["counters"]["relay_approvals_last_hour"] = self.relay_approvals_last_hour()
+        if not await self.push_policy_settings():
+            decision = Decision.deny("could not load the policy settings into the policy engine; failing closed",
+                                     risk="high", error=True)
+        else:
+            decision = Decision("allow", ["governance off"]) if self.s.mode == "off" else await self.policy.decide(policy_in)
+        if decision.decision != "allow" and self.s.mode != "off":
+            self.record(call, decision, forwarded=False, status=403, event="approval", **fields)
+            if any(r.startswith("relay rate limit") for r in decision.reasons):
+                self.alert("relay_rate_limit", decision.reasons[0], incident=approval.incident_id,
+                           approval_id=approval.id, approver=approver["id"])
+            return JSONResponse({"error": "; ".join(decision.reasons), "reasons": decision.reasons,
+                                 "approval": approval.public()}, status_code=403)
+        names = {"decided_by_name": approver.get("name"), "approved_via": approver["via"],
+                 "slack_display_name": display_name}
+        if verb == "deny":
+            message = f"denied by {approver.get('name') or approver['id']}: {(reason or 'no reason given')[:500]}"
+            self.approvals.finish(approval, "denied", message, decided_by=approver["id"], decided_at=self.clock(), **names)
+            self.record(call, Decision.deny(message, risk=approval.risk), forwarded=False, status=200, event="approval",
+                        denied_by=approver["id"], **fields)
+            return JSONResponse(approval.public())
+        approval.decided_by, approval.decided_at = approver["id"], self.clock()
+        for name, value in names.items():
+            setattr(approval, name, value)
+        if not self.approvals.begin(approval):  # on disk: pending -> executing, exactly once
+            return JSONResponse({"error": f"the approval is {approval.status}"}, status_code=409)
+        self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=False, status=200,
+                    event="approval", approved_by=approver["id"], **fields)
+        try:
+            await self.execute(approval, approver["id"])
+        except BaseException:  # a bug or a cancelled request: whether it reached Kubernetes is unknown
+            if approval.status == "executing":
+                self.approvals.finish(approval, "unknown", "sending this change failed unexpectedly; it was not "
+                                      "sent again. Check the cluster.")
+                self.alert("approval_interrupted", f"approval {approval.id} failed while executing; outcome unknown",
+                           incident=approval.incident_id, approval_id=approval.id)
+            raise
+        return JSONResponse(approval.public(), status_code=200 if approval.status == "executed" else 409)
+
+    # ----- the Slack approvals bot (identity "approval-relay"): three endpoints, nothing else -----
+
+    def relay(self, request: Request, call: Call) -> Principal:
+        call.principal = self.authenticate(request)
+        if call.principal.kind != "relay":
+            raise Rejected(403, "only the approval relay may use /relay endpoints", -32003)
+        return call.principal
+
+    async def relay_list(self, request: Request) -> Response:
+        """GET /relay/approvals: pending approvals and the recent final ones, as Slack shows them."""
+        call = Call("relay", "/relay/approvals", method="GET")
+        try:
+            self.relay(request, call)
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="relay")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        risks = tuple(self.relay_confirm_risks)
+        return JSONResponse({"approvals": [a.relay_view(risks) for a in self.approvals.listing(self.clock())]})
+
+    async def relay_message(self, request: Request) -> Response:
+        """POST /relay/approvals/{id}/message {channel, ts, shown_status}: where the bot posted it."""
+        call = Call("relay", "/relay/approvals", method="message")
+        try:
+            self.relay(request, call)
+            approval = self.approvals.get(request.path_params["id"], self.clock())
+            if approval is None:
+                raise Rejected(404, "no such approval")
+            payload = json.loads(await self.body(request) or b"{}")
+            channel, ts, shown = (payload.get(k) if isinstance(payload, dict) else None
+                                  for k in ("channel", "ts", "shown_status"))
+            if not (isinstance(channel, str) and SLACK_CHANNEL.fullmatch(channel) and isinstance(ts, str)
+                    and SLACK_TS.fullmatch(ts) and shown in (*FINAL_STATUSES, "pending")):
+                raise Rejected(400, "send {channel, ts, shown_status} as Slack gave them")
+            if approval.slack and (approval.slack.get("channel"), approval.slack.get("ts")) != (channel, ts):
+                raise Rejected(409, "this approval was already posted elsewhere")
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="relay")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        except ValueError:
+            return JSONResponse({"error": "the body must be JSON"}, status_code=400)
+        approval.slack = {"channel": channel, "ts": ts, "shown_status": shown}
+        self.approvals.save(approval)
+        return JSONResponse({"ok": True})
+
+    async def relay_decide(self, request: Request) -> Response:
+        """POST /relay/approvals/{id}/decision {verb, slack_user_id, display_name, review_hash, confirm_text?, reason?}
+
+        The bot only forwards who clicked what. The gateway checks everything again: the allow-list (its
+        own), pending and unexpired, review_hash, the typed confirmation, separation of duties, the rate
+        limit, then (when it executes) the kill switch and the blast radius."""
+        call = Call("approval", "/relay/approvals", method="decision")
+        async with self._approving:
             try:
-                await self.execute(approval, human.name)
-            except BaseException:  # a bug or a cancelled request: whether it reached Kubernetes is unknown
-                if approval.status == "executing":
-                    self.approvals.finish(approval, "unknown", "sending this change failed unexpectedly; it was not "
-                                          "sent again. Check the cluster.")
-                    self.alert("approval_interrupted", f"approval {approval.id} failed while executing; outcome unknown",
-                               incident=approval.incident_id, approval_id=approval.id)
-                raise
-            return JSONResponse(approval.public(), status_code=200 if approval.status == "executed" else 409)
+                self.relay(request, call)
+                payload = json.loads(await self.body(request) or b"{}")
+                if not isinstance(payload, dict):
+                    raise Rejected(400, "the body must be a JSON object")
+                verb, user = payload.get("verb"), payload.get("slack_user_id")
+                call.method = verb if isinstance(verb, str) else "decision"
+                if verb not in ("approve", "deny"):
+                    raise Rejected(400, "verb must be approve or deny")
+                if not isinstance(user, str) or not SLACK_USER.fullmatch(user):
+                    raise Rejected(400, "slack_user_id is not a Slack member ID")
+                approval = self.pending_approval(request.path_params["id"], call)
+                if payload.get("review_hash") != approval.review_hash:
+                    raise Rejected(409, "review_hash does not match: the change differs from what Slack showed")
+            except Rejected as e:
+                self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="approval",
+                            approval_id=request.path_params["id"])
+                return JSONResponse({"error": e.reason}, status_code=e.status)
+            except ValueError:
+                return JSONResponse({"error": "the body must be JSON"}, status_code=400)
+            entry = self.approvers.slack(user)
+            approver = {"via": "slack", "id": f"slack:{user}", "on_allow_list": entry is not None,
+                        "human": (entry or {}).get("human"), "max_risk": (entry or {}).get("max_risk", "low"),
+                        "name": (entry or {}).get("name")}
+            typed = payload.get("confirm_text")
+            confirmed = isinstance(typed, str) and typed.strip() == str(approval.args.get("name"))
+            display = payload.get("display_name")
+            display = display[:80] if isinstance(display, str) else None
+            return await self.settle(call, approval, verb, approver, str(payload.get("reason") or "")[:500],
+                                     confirmed, display)
+
+    # ----- runtime policy settings (humans only, logged) -----
+
+    async def policy_settings_view(self, request: Request) -> Response:
+        """GET /policy/settings: what is in force (data.json defaults, overridden by a human at runtime).
+        POST {"separation_of_duties": true|false}: needs the policy role; logged; pushed to OPA."""
+        call = Call("admin", "/policy/settings", method=request.method)
+        try:
+            if request.method == "GET":
+                self.human(request, "investigate", call)
+                return JSONResponse({"runtime": self.policy_settings(), "policy_version": self.version})
+            human = self.human(request, "policy", call)
+            payload = json.loads(await self.body(request) or b"{}")
+            sod = payload.get("separation_of_duties") if isinstance(payload, dict) else None
+            if not isinstance(sod, bool) or set(payload) != {"separation_of_duties"}:
+                raise Rejected(400, 'send {"separation_of_duties": true or false}')
+        except Rejected as e:
+            self.record(call, Decision.deny(e.reason), forwarded=False, status=e.status, event="policy_setting")
+            return JSONResponse({"error": e.reason}, status_code=e.status)
+        except ValueError:
+            return JSONResponse({"error": "the body must be JSON"}, status_code=400)
+        before = self.policy_settings().get("separation_of_duties")
+        self.store.set("policy_settings", self.policy_settings() | {"separation_of_duties": sod})
+        pushed = await self.push_policy_settings()
+        what = "on" if sod else "off (solo mode)"
+        self.record(call, Decision("allow", [f"separation of duties turned {what} by {human.name}"], "high"),
+                    forwarded=False, status=200, event="policy_setting", setting="separation_of_duties",
+                    before=before, after=sod, changed_by=human.name, pushed_to_opa=pushed)
+        log.warning("separation of duties turned %s by %s", what, human.name)
+        return JSONResponse({"runtime": self.policy_settings(), "pushed_to_opa": pushed})
 
     async def execute(self, approval: Approval, approved_by: str) -> None:
         """The gateway sends the stored request itself, after checking policy again with the approval."""
@@ -838,6 +1021,7 @@ class Gateway:
                     incident=approval.incident_id, principal=agent, request_id=approval.request.get("id"),
                     body=approval.request)
         fields = {"approval_id": approval.id, "requested_by": approval.requested_by, "approved_by": approved_by,
+                  "approved_by_name": approval.decided_by_name, "approved_via": approval.approved_via,
                   "executed_by": "gateway"}
 
         def fail(decision: Decision, status: int, final: str = "failed") -> None:
@@ -923,6 +1107,10 @@ class Gateway:
             Route("/approvals", self.approvals_list, methods=["GET"]),
             Route("/approvals/{id}", self.approval_get, methods=["GET"]),
             Route("/approvals/{id}/{verb:str}", self.approval_decide, methods=["POST"]),
+            Route("/relay/approvals", self.relay_list, methods=["GET"]),
+            Route("/relay/approvals/{id}/message", self.relay_message, methods=["POST"]),
+            Route("/relay/approvals/{id}/decision", self.relay_decide, methods=["POST"]),
+            Route("/policy/settings", self.policy_settings_view, methods=["GET", "POST"]),
             Route("/pins", self.pins_view, methods=["GET"]),
             Route("/pins/{route}", self.repin, methods=["POST"]),
         ]

@@ -88,6 +88,11 @@ secret agent-keys-readonly $(for a in incident-commander metrics-agent logs-agen
 secret agent-key-remediation --from-file=.keys/agents/remediation-agent/remediation-agent.pem
 kubectl -n opsmesh create configmap opa-policies --from-file=policies/gateway.rego --from-file=policies/data.json \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# The Slack approver allow-list belongs to the gateway (the bot never sees it). No file: nobody may approve from Slack.
+if [ -f config/approvers.json ]; then
+  kubectl -n opsmesh create configmap approvers --from-file=approvers.json=config/approvers.json \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
 if [ -f .env ]; then
   kubectl -n opsmesh create secret generic llm-env --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 else

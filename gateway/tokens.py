@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import jwt
 
-from agents.common.auth import ALG, AUDIENCE, HUMAN_ISSUER, HUMAN_TTL_S, ISSUER, MAX_ACCESS_TTL_S
+from agents.common.auth import ALG, AUDIENCE, HUMAN_ISSUER, HUMAN_TTL_S, ISSUER, MAX_ACCESS_TTL_S, RELAY_ISSUER, RELAY_TTL_S
 from gateway.registry import HUMAN_ROLES
 
 LEEWAY_S = 10
@@ -25,7 +25,7 @@ class AuthError(Exception):
 
 @dataclass(frozen=True)
 class Principal:
-    kind: str  # "agent" | "human" | "gateway"
+    kind: str  # "agent" | "human" | "relay" | "gateway"
     name: str
     scopes: frozenset[str] = field(default_factory=frozenset)
     roles: frozenset[str] = field(default_factory=frozenset)
@@ -69,11 +69,13 @@ def decode(token: str, key: bytes, issuer: str, audience: str) -> dict:
 
 
 class Authenticator:
-    def __init__(self, issuer_public: bytes, humans: dict[str, bytes], agents: frozenset[str], clock=time.time):
+    def __init__(self, issuer_public: bytes, humans: dict[str, bytes], agents: frozenset[str], clock=time.time,
+                 relays: dict[str, bytes] | None = None):
         self.issuer_public = issuer_public
         self.humans = humans
         self.agents = agents
         self.clock = clock
+        self.relays = relays or {}
 
     def authenticate(self, authorization: str | None) -> Principal:
         if not authorization or not authorization.startswith("Bearer "):
@@ -89,6 +91,8 @@ class Authenticator:
             return self._agent(token)
         if issuer == HUMAN_ISSUER:
             return self._human(token, str(header.get("kid", "")))
+        if issuer == RELAY_ISSUER:
+            return self._relay(token, str(header.get("kid", "")))
         raise AuthError("token has the wrong issuer")
 
     def _agent(self, token: str) -> Principal:
@@ -112,3 +116,14 @@ class Authenticator:
         if claims.get("kind") != "human" or claims["sub"] != kid:
             raise AuthError("not a human token")
         return Principal("human", kid, roles=HUMAN_ROLES, token_id=claims["jti"])
+
+    def _relay(self, token: str, kid: str) -> Principal:
+        """The approvals bot: no scopes, no roles. Only the /relay/ endpoints accept it."""
+        key = self.relays.get(kid)
+        if key is None:
+            raise AuthError("token is signed by an unknown relay key")
+        claims = decode(token, key, RELAY_ISSUER, AUDIENCE)
+        check_times(claims, self.clock(), RELAY_TTL_S)
+        if claims.get("kind") != "relay" or claims["sub"] != kid:
+            raise AuthError("not a relay token")
+        return Principal("relay", kid, token_id=claims["jti"])

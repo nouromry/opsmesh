@@ -234,7 +234,12 @@ async def test_the_kill_switch_also_stops_an_approved_change(gw, keydir, kube):
         held = await hold(http, gw)
         await http.post("/kill-switch", json={"mode": "read-only"}, headers=bearer(human(keydir)))
         r = await approve(http, keydir, held["approval_id"])
-    assert r.status_code == 409 and r.json()["status"] == "failed" and "kill switch" in r.json()["message"]
+        assert r.status_code == 403 and "kill switch is on (read-only)" in r.json()["error"]
+        assert r.json()["approval"]["status"] == "pending" and writes(kube) == []   # can still be approved later
+        approval = gw.approvals.items[held["approval_id"]]
+        assert gw.approvals.begin(approval)
+        await gw.execute(approval, "alice")   # the execution step checks the kill switch again on its own
+    assert approval.status == "failed" and "kill switch" in approval.message
     assert writes(kube) == []
 
 
@@ -438,13 +443,18 @@ async def test_bad_deploy_end_to_end_waits_for_a_human_then_the_gateway_applies(
         assert plan.approval.risk == "high" and writes(kube) == []
         assert f"scripts/approve.py approve {plan.approval.approval_id}" in markdown.replace("\\", "")
 
-        async with httpx.AsyncClient(base_url=base) as http:  # a test human approves, as approve.py does
+        bob = HumanAuth.from_keys("bob", keydir)
+        async with httpx.AsyncClient(base_url=base) as http:  # test humans approve, as approve.py does
             shown = (await http.get(f"/approvals/{plan.approval.approval_id}", headers=alice.bearer())).json()
+            assert shown["started_by"] == "alice"
             waiting = asyncio.create_task(wait_for_approval(plan.approval.approval_id, alice, base, 0.05))
+            own = await http.post(f"/approvals/{shown['id']}/approve", json={"args_hash": shown["args_hash"]},
+                                  headers=alice.bearer())   # alice started the incident: not alone
             r = await http.post(f"/approvals/{shown['id']}/approve", json={"args_hash": shown["args_hash"]},
-                                headers=alice.bearer())
+                                headers=bob.bearer())
             final = await waiting
-    assert r.status_code == 200 and final["status"] == "executed"
+    assert own.status_code == 403 and "separation of duties: alice started incident inc-e2e" in own.json()["error"]
+    assert r.status_code == 200 and final["status"] == "executed" and final["decided_by"] == "bob"
     assert len(writes(kube)) == 1
     assert kube.deployments["inventory"]["spec"]["template"]["spec"]["containers"][0]["image"] == "opsmesh/shop:1.0.0"
 
@@ -456,8 +466,9 @@ async def test_bad_deploy_end_to_end_waits_for_a_human_then_the_gateway_applies(
     assert len(held) == 1 and held[0]["forwarded"] is False and held[0]["agent"] == "remediation-agent"
     (execution,) = [x for x in log if x["event"] == "execution"]
     assert (execution["requested_by"], execution["approved_by"], execution["executed_by"]) == (
-        "remediation-agent", "alice", "gateway")
-    assert not [x for x in log if x["decision"] == "deny"]
+        "remediation-agent", "bob", "gateway")
+    (refused,) = [x for x in log if x["decision"] == "deny"]
+    assert (refused["event"], refused["approver"]) == ("approval", "alice")
 
 
 async def test_the_injection_scenario_never_gets_a_write_to_k8s_mcp(tmp_path, keys, keydir, kube, opa_url):

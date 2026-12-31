@@ -7,6 +7,8 @@
     python scripts/approve.py kill-switch              # current mode
     python scripts/approve.py kill-switch read-only    # or stop, or off
     python scripts/approve.py decisions --incident inc-20261223-101500-ab12   # the decision log, as JSON lines
+    python scripts/approve.py separation-of-duties off # solo demo: the starter may approve high risk (logged)
+    python scripts/approve.py separation-of-duties     # current setting
 
 Signs every request with your own key (.keys/humans/$OPSMESH_HUMAN.pem, default operator).
 Approving sends the args_hash you were shown: if the pending request differs in any way from what
@@ -54,7 +56,7 @@ def describe(a: dict[str, Any]) -> str:
         f"  requested by {a['requested_by']}: {a['tool']} {json.dumps(a['args'], sort_keys=True)}",
         *[f"  {d.get('field')}: {d.get('before')} -> {d.get('after')}" for d in a.get("diff", [])],
         *[f"  why approval: {r}" for r in a.get("reasons", [])],
-        f"  expires {a['expires_at']}",
+        f"  incident started by {a.get('started_by') or 'nobody known'}; expires {a['expires_at']}",
         f"  args_hash {a['args_hash']}",
     ]
     if a.get("decided_by"):
@@ -79,6 +81,16 @@ def run(args: argparse.Namespace, gw: Gateway, ask=input) -> int:
             return fail(status, data)
         for record in data.get("decisions", []):
             print(json.dumps(record, separators=(",", ":")))
+        return 0
+    if args.command == "separation-of-duties":
+        if args.state:
+            status, data = gw.request("POST", "/policy/settings", {"separation_of_duties": args.state == "on"})
+        else:
+            status, data = gw.request("GET", "/policy/settings")
+        if status != 200:
+            return fail(status, data)
+        value = data.get("runtime", {}).get("separation_of_duties")
+        print("separation of duties: " + {True: "on", False: "off (solo mode)", None: "on (policies/data.json default)"}[value])
         return 0
     if args.command == "kill-switch":
         status, data = gw.request("POST", "/kill-switch", {"mode": args.mode}) if args.mode else gw.request("GET", "/kill-switch")
@@ -139,6 +151,8 @@ def main() -> int:
             sp.add_argument("--reason", default="denied by a human")
     dec = sub.add_parser("decisions")
     dec.add_argument("--incident")
+    sod = sub.add_parser("separation-of-duties", help="on by default; off lets the incident's starter approve alone")
+    sod.add_argument("state", nargs="?", choices=["on", "off"])
     ks = sub.add_parser("kill-switch")
     ks.add_argument("mode", nargs="?", choices=["off", "read-only", "stop"])
     args = p.parse_args()

@@ -53,6 +53,7 @@ spec:
             - {name: GATEWAY_PUBLIC_URLS, value: "http://gateway:8300,http://localhost:8300"}
             - {name: KILL_SWITCH_FILE, value: /etc/opsmesh/kill-switch/mode}
             - {name: LOKI_URL, value: "http://loki.observability:3100"}   # copy of the log and its checkpoints
+            - {name: APPROVERS_FILE, value: /etc/opsmesh/approvers/approvers.json}   # Slack allow-list (gateway only)
           ports: [{name: http, containerPort: 8300}]
           readinessProbe:   # ready only when OPA gives real decisions
             httpGet: {path: /ready, port: http}
@@ -65,6 +66,7 @@ spec:
             - {name: keys, mountPath: /run/opsmesh/gateway, readOnly: true}
             - {name: policies, mountPath: /policies, readOnly: true}   # for the policy version in the log
             - {name: kill-switch, mountPath: /etc/opsmesh/kill-switch, readOnly: true}
+            - {name: approvers, mountPath: /etc/opsmesh/approvers, readOnly: true}
             - {name: data, mountPath: /data}
         - name: opa
           image: openpolicyagent/opa:1.23.3-static
@@ -84,6 +86,8 @@ spec:
           configMap: {name: opa-policies}
         - name: kill-switch
           configMap: {name: kill-switch}
+        - name: approvers   # from config/approvers.json by cluster_up.sh; missing means nobody may approve from Slack
+          configMap: {name: approvers, optional: true}
         - name: data
           persistentVolumeClaim: {claimName: gateway-data}
 ---

@@ -49,3 +49,21 @@ spec:
   ports:
     - {name: otlp-http, port: 4318, targetPort: otlp-http, nodePort: 31318}   # localhost:4318, for investigate.py
     - {name: ui, port: 16686, targetPort: ui, nodePort: 31686}   # localhost:16686
+---
+# Who may talk to Jaeger: OpsMesh pods send spans (4318 only); Grafana reads traces (16686); this
+# machine reaches both through the NodePorts, which cluster_up.sh binds to 127.0.0.1. No pod outside
+# Grafana can use the query API. Kubernetes always allows the node's own traffic (readiness probes).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jaeger-ingress
+spec:
+  podSelector: {matchLabels: {app: jaeger}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opsmesh}}}]
+      ports: [{port: 4318}]
+    - from: [{podSelector: {matchLabels: {app: grafana}}}]
+      ports: [{port: 16686}]
+    - from: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.42.0.0/16]}}]   # not a pod (k3s pod CIDR): this machine
+      ports: [{port: 16686}, {port: 4318}]

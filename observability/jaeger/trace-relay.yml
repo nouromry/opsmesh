@@ -1,0 +1,37 @@
+# docker compose only: the agents' one way to Jaeger. OTLP/HTTP in, OTLP/HTTP out to jaeger:4318.
+# No query API, no storage: an agent can send spans, never read traces. On Kubernetes the same is
+# done with NetworkPolicies (k8s/observability/jaeger.yaml, k8s/opsmesh/network-policies.yaml).
+service:
+  extensions: [healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http]
+  telemetry:
+    metrics:
+      level: none
+    logs:
+      level: warn
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 40
+  batch: {}
+
+exporters:
+  otlp_http:
+    endpoint: http://jaeger:4318

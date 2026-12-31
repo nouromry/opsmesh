@@ -118,8 +118,10 @@ AGENT_PODS = {"agents-readonly": {"incident-commander", "metrics-agent", "logs-a
 
 def test_only_the_gateway_reaches_mcp_servers_and_agents():
     policies = {o["metadata"]["name"]: o["spec"] for _, o in objects() if o["kind"] == "NetworkPolicy"}
-    assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only", "approvals-bot-no-ingress"}
-    policies.pop("approvals-bot-no-ingress")   # tested with the bot: no ingress at all
+    assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only", "approvals-bot-no-ingress",
+                             "agents-egress", "jaeger-ingress"}
+    for tested_elsewhere in ("approvals-bot-no-ingress", "agents-egress", "jaeger-ingress"):   # their own tests
+        policies.pop(tested_elsewhere)
     mcp = policies["mcp-servers-from-gateway-only"]
     assert mcp["podSelector"]["matchExpressions"][0]["values"] == ["metrics-mcp", "logs-mcp", "k8s-mcp"]
     for spec in policies.values():
@@ -246,13 +248,10 @@ def test_docker_compose_agents_cannot_reach_the_mcp_servers():
     services = compose["services"]
     agents = ["metrics-agent", "logs-agent", "incident-commander"]
     for name in agents:
-        assert services[name].get("networks", compose["x-agent"]["networks"]) == ["agents", "traces"]
+        assert services[name].get("networks", compose["x-agent"]["networks"]) == ["agents", "agent-traces"]
         assert "ports" not in services[name]
     members = {n for n, s in services.items() if "agents" in (s.get("networks") or [])}
     assert members == {"gateway"} | set(agents)
-    # traces: the agents and Jaeger only. Jaeger does not route between networks: it receives spans.
-    tracing = {n for n, s in services.items() if "traces" in (s.get("networks") or [])}
-    assert tracing == {"jaeger"} | set(agents) and services["jaeger"]["networks"] == ["default", "traces"]
 
 
 
@@ -300,3 +299,94 @@ def test_every_opsmesh_service_traces_to_jaeger_and_jaeger_is_pinned_and_bounded
     assert list(config["receivers"]["otlp"]["protocols"]) == ["http"]
     grafana = (K8S / "observability/grafana.yaml").read_text(encoding="utf-8")
     assert "type: jaeger" in grafana and "datasourceUid: jaeger" in grafana   # Loki line -> trace
+
+
+# ---------- no path from an agent to an MCP server except through the gateway ----------
+
+def compose_networks() -> tuple[dict, dict[str, set[str]]]:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    nets = {n: set(s.get("networks") or (["default"] if s.get("network_mode") is None else [])) for n, s in services.items()}
+    return services, nets
+
+
+def kinds(services) -> tuple[set[str], set[str]]:
+    """Agents and MCP servers, found by the code they run, not by their names."""
+    cmd = {n: " ".join(s.get("command") or []) for n, s in services.items()}
+    agents = {n for n, c in cmd.items() if " agents." in f" {c}"}
+    mcp = {n for n, c in cmd.items() if " mcp_servers." in f" {c}"}
+    return agents, mcp
+
+
+def test_no_agent_container_shares_a_network_with_an_mcp_server():
+    services, nets = compose_networks()
+    agents, mcp = kinds(services)
+    assert agents == {"metrics-agent", "logs-agent", "incident-commander"} and mcp == {"metrics-mcp", "logs-mcp"}
+    for a in agents:
+        for m in mcp:
+            assert not nets[a] & nets[m], f"{a} and {m} share {nets[a] & nets[m]}"
+
+
+def test_whatever_an_agent_can_reach_is_the_gateway_or_the_ingest_only_trace_relay():
+    services, nets = compose_networks()
+    agents, mcp = kinds(services)
+    neighbours = {n for n in services if n not in agents and any(nets[n] & nets[a] for a in agents)}
+    assert neighbours == {"gateway", "trace-relay"}
+    # trace-relay: OTLP in, OTLP out to Jaeger. No query API, no storage, no published port.
+    relay = services["trace-relay"]
+    assert "ports" not in relay and relay["image"] == services["jaeger"]["image"]
+    config = yaml.safe_load((ROOT / "observability/jaeger/trace-relay.yml").read_text(encoding="utf-8"))
+    assert config["service"]["extensions"] == ["healthcheckv2"]
+    assert config["service"]["pipelines"] == {"traces": {"receivers": ["otlp"], "processors": ["memory_limiter", "batch"],
+                                                         "exporters": ["otlp_http"]}}
+    assert config["exporters"] == {"otlp_http": {"endpoint": "http://jaeger:4318"}}
+    assert not nets["trace-relay"] & set().union(*(nets[m] for m in mcp))
+    assert nets["jaeger"] & nets["trace-relay"] and not nets["jaeger"] & nets[next(iter(agents))]
+    for a in agents:
+        assert services[a]["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://trace-relay:4318"
+
+
+def policies() -> dict[str, dict]:
+    return {o["metadata"]["name"]: o["spec"] for _, o in objects() if o["kind"] == "NetworkPolicy"}
+
+
+POD_CIDR, SERVICE_CIDR = "10.42.0.0/16", "10.43.0.0/16"   # k3s defaults; cluster_up.sh does not change them
+
+
+def test_cluster_agents_may_connect_only_to_the_gateway_dns_jaeger_ingest_and_outside():
+    assert "cluster-cidr" not in (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    egress = policies()["agents-egress"]
+    assert egress["podSelector"] == {"matchLabels": {"opsmesh.io/agent": "true"}} and egress["policyTypes"] == ["Egress"]
+    allowed = []
+    for rule in egress["egress"]:
+        ports = sorted(p["port"] for p in rule["ports"])   # every rule names its ports
+        (peer,) = rule["to"]
+        if "ipBlock" in peer:
+            assert peer["ipBlock"]["cidr"] == "0.0.0.0/0"
+            assert {POD_CIDR, SERVICE_CIDR} <= set(peer["ipBlock"]["except"])   # never a pod or a Service directly
+            allowed.append(("outside", tuple(ports)))
+        else:
+            ns = (peer.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name", "opsmesh")
+            app = peer["podSelector"]["matchLabels"]
+            allowed.append((ns, tuple(sorted(app.values())), tuple(ports)))
+    assert sorted(allowed, key=str) == sorted([
+        ("opsmesh", ("gateway",), (8300,)),
+        ("kube-system", ("kube-dns",), (53, 53)),
+        ("observability", ("jaeger",), (4318,)),
+        ("outside", (443, 11434)),
+    ], key=str)
+    agent_pods = [deployment(n) for n in AGENT_PODS]
+    assert all(d["spec"]["template"]["metadata"]["labels"]["opsmesh.io/agent"] == "true" for d in agent_pods)
+
+
+def test_cluster_jaeger_query_api_is_for_grafana_and_this_machine_only():
+    spec = policies()["jaeger-ingress"]
+    assert spec["podSelector"] == {"matchLabels": {"app": "jaeger"}} and spec["policyTypes"] == ["Ingress"]
+    for rule in spec["ingress"]:
+        ports = {p["port"] for p in rule["ports"]}
+        (peer,) = rule["from"]
+        if 16686 in ports:   # the query API: Grafana's pod, or not a pod at all
+            assert peer == {"podSelector": {"matchLabels": {"app": "grafana"}}} or (
+                peer["ipBlock"]["cidr"] == "0.0.0.0/0" and POD_CIDR in peer["ipBlock"]["except"]), peer
+        if "namespaceSelector" in peer:   # OpsMesh pods, agents included: spans in, nothing else
+            assert ports == {4318}

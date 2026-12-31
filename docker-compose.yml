@@ -13,7 +13,9 @@ x-agent: &agent
   env_file: [{path: .env, required: false}]   # API keys and budgets
   extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama on the host
   user: "10001:10001"   # as on Kubernetes; owns its key copy in runtime-keys
-  networks: [agents, traces]   # agents: the gateway is the only other member, no direct way to an MCP server
+  # agents: the gateway is the only other member, no direct way to an MCP server.
+  # agent-traces: trace-relay only (OTLP in, nothing to read).
+  networks: [agents, agent-traces]
   depends_on: [gateway]
   restart: unless-stopped
 
@@ -23,7 +25,7 @@ x-agent-env: &agent-env
   OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
   GATEWAY_URL: http://gateway:8300
   OPSMESH_KEY_DIR: /run/opsmesh/keys
-  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318   # traces: ids, decisions, token counts; no prompts
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://trace-relay:4318   # traces: ids, decisions, token counts; no prompts
 
 services:
   # ---------- ShopLite: the system the agents will look after ----------
@@ -64,13 +66,21 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
     volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
     ports: ["3000:3000"]
-  jaeger:   # traces, in memory only (Phase 5). Agents reach it on "traces" only: a sink that calls nothing.
+  jaeger:   # traces, in memory only (Phase 5). The agents never reach it: they send to trace-relay.
     image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     command: ["--config", "/etc/jaeger/jaeger.yml"]
     environment: {GOMEMLIMIT: 100MiB}
     volumes: ["./k8s/observability/jaeger/jaeger.yml:/etc/jaeger/jaeger.yml:ro"]
-    networks: [default, traces]
+    networks: [default, trace-backend]
     ports: ["127.0.0.1:16686:16686", "127.0.0.1:4318:4318"]   # UI; OTLP for investigate.py on the host
+
+  trace-relay:   # the agents' only way to Jaeger: OTLP in and out, no query API, no storage
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config", "/etc/jaeger/trace-relay.yml"]
+    environment: {GOMEMLIMIT: 40MiB}
+    volumes: ["./observability/jaeger/trace-relay.yml:/etc/jaeger/trace-relay.yml:ro"]
+    networks: [agent-traces, trace-backend]
+    depends_on: [jaeger]
 
   # ---------- MCP servers (read-only in Phase 1); only the gateway reaches them ----------
   metrics-mcp:
@@ -184,8 +194,9 @@ services:
          volume: {subpath: agents/incident-commander}}
 
 networks:
-  agents: {}
-  traces: {}   # agents -> Jaeger, and nothing else
+  agents: {}          # the gateway and the agents
+  agent-traces: {}    # the agents and trace-relay
+  trace-backend: {}   # trace-relay and jaeger
 
 volumes:
   gateway-data: {}

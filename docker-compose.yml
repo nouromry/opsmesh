@@ -12,6 +12,7 @@ x-agent: &agent
   image: opsmesh-agents
   env_file: [{path: .env, required: false}]   # API keys and budgets
   extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama on the host
+  user: "10001:10001"   # as on Kubernetes; owns its key copy in runtime-keys
   networks: [agents]   # the gateway is the only other member: no direct way to an MCP server
   depends_on: [gateway]
   restart: unless-stopped
@@ -76,12 +77,17 @@ services:
     ports: ["127.0.0.1:8102:8102"]
 
   # ---------- Governance gateway (Phase 4): the one way to the tools and the agents ----------
-  keys:   # makes missing keys in ./.keys (ignored by git), then exits; existing keys are kept
+  keys:   # makes missing keys in ./.keys (ignored by git), then installs each service's copy and exits
     build: {context: ., dockerfile: gateway/Dockerfile}
     image: opsmesh-gateway
-    command: ["python", "scripts/keys.py", "--dir", "/keys", "--human", "${OPSMESH_HUMAN:-operator}"]
-    user: "${OPSMESH_UID:-0}:${OPSMESH_GID:-0}"   # on Linux: OPSMESH_UID=$(id -u) OPSMESH_GID=$(id -g)
-    volumes: ["./.keys:/keys"]
+    # Root only here, to give the copies in runtime-keys to uid 10001 (a bind mount keeps the host's
+    # owner and mode 0600, which the services cannot read). On Linux also set
+    # OPSMESH_UID=$(id -u) OPSMESH_GID=$(id -g), so ./.keys stays yours.
+    user: "0:0"
+    command: ["python", "scripts/keys.py", "--dir", "/keys", "--human", "${OPSMESH_HUMAN:-operator}",
+              "--install", "/runtime", "--owner", "${OPSMESH_UID:-}:${OPSMESH_GID:-}"]
+    volumes: ["./.keys:/keys", "runtime-keys:/runtime"]
+    network_mode: none
     restart: "no"
   gateway:
     image: opsmesh-gateway
@@ -96,7 +102,8 @@ services:
       OPA_URL: http://127.0.0.1:8181
       GATEWAY_PUBLIC_URLS: http://gateway:8300,http://localhost:8300
     volumes:
-      - ./.keys/gateway:/run/opsmesh/gateway:ro   # public keys and the issuer key only
+      - {type: volume, source: runtime-keys, target: /run/opsmesh/gateway, read_only: true,
+         volume: {subpath: gateway}}   # public keys and the issuer key only
       - ./policies:/policies:ro
       - gateway-data:/data   # decision log: counters survive a restart
     networks: [default, agents]
@@ -121,7 +128,9 @@ services:
       PORT: "8202"
       PUBLIC_URL: http://gateway:8300/a2a/metrics-agent
       METRICS_MCP_URL: http://gateway:8300/mcp/metrics
-    volumes: ["./.keys/agents/metrics-agent:/run/opsmesh/keys:ro"]
+    volumes:
+      - {type: volume, source: runtime-keys, target: /run/opsmesh/keys, read_only: true,
+         volume: {subpath: agents/metrics-agent}}
   logs-agent:
     <<: *agent
     command: ["python", "-m", "agents.logs_agent.server"]
@@ -130,7 +139,9 @@ services:
       PORT: "8203"
       PUBLIC_URL: http://gateway:8300/a2a/logs-agent
       LOGS_MCP_URL: http://gateway:8300/mcp/logs
-    volumes: ["./.keys/agents/logs-agent:/run/opsmesh/keys:ro"]
+    volumes:
+      - {type: volume, source: runtime-keys, target: /run/opsmesh/keys, read_only: true,
+         volume: {subpath: agents/logs-agent}}
   incident-commander:
     <<: *agent
     command: ["python", "-m", "agents.commander.server"]
@@ -139,10 +150,13 @@ services:
       PORT: "8201"
       PUBLIC_URL: http://localhost:8300/a2a/incident-commander   # called from the host by scripts/investigate.py
       AGENT_URLS: http://gateway:8300/a2a/metrics-agent,http://gateway:8300/a2a/logs-agent
-    volumes: ["./.keys/agents/incident-commander:/run/opsmesh/keys:ro"]
+    volumes:
+      - {type: volume, source: runtime-keys, target: /run/opsmesh/keys, read_only: true,
+         volume: {subpath: agents/incident-commander}}
 
 networks:
   agents: {}
 
 volumes:
   gateway-data: {}
+  runtime-keys: {}   # filled by the keys step; one subpath per service

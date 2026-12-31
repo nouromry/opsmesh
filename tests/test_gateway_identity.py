@@ -28,7 +28,7 @@ from agents.common.auth import (
 from agents.identities import ALL
 from gateway.cards import CardRejected, verify_card
 from gateway.issuer import Issuer
-from gateway.keys import GatewayKeys, ensure_keys, new_private_key, public_pem
+from gateway.keys import GatewayKeys, ensure_keys, install_runtime_keys, new_private_key, public_pem
 from gateway.registry import scopes_for
 from gateway.tokens import AuthError, Authenticator
 from a2a.types import AgentSkill
@@ -77,6 +77,27 @@ def test_keys_are_created_once_and_never_overwritten(tmp_path):
     # The gateway's directory holds no agent or human private key.
     assert not any(b"PRIVATE" in p.read_bytes() for p in (tmp_path / "gateway").glob("*.pub.pem"))
 
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "getuid"), reason="needs os.chown (Linux CI)")
+def test_compose_key_install_gives_each_service_only_its_own_keys(tmp_path):
+    """docker compose: the copies are owned by the services' uid, private ones 0400, one directory each."""
+    import os
+    import stat
+
+    ensure_keys(tmp_path / "src", ["metrics-agent", "logs-agent"], ["alice"])
+    uid, gid = os.getuid(), os.getgid()
+    install_runtime_keys(tmp_path / "src", tmp_path / "rt", uid, gid)
+    install_runtime_keys(tmp_path / "src", tmp_path / "rt", uid, gid)   # a second run rewrites the copies
+    gw = tmp_path / "rt" / "gateway"
+    assert sorted(p.name for p in gw.iterdir()) == [
+        "agent-logs-agent.pub.pem", "agent-metrics-agent.pub.pem", "human-alice.pub.pem", "issuer.pem"]
+    assert stat.S_IMODE((gw / "issuer.pem").stat().st_mode) == 0o400
+    agent = tmp_path / "rt" / "agents" / "metrics-agent"
+    assert [p.name for p in agent.iterdir()] == ["metrics-agent.pem"]
+    assert stat.S_IMODE((agent / "metrics-agent.pem").stat().st_mode) == 0o400
+    assert (agent / "metrics-agent.pem").stat().st_uid == uid
+    assert not (tmp_path / "rt" / "humans").exists()   # a human key never leaves the host
 
 # ---------- issuer ----------
 

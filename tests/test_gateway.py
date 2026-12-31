@@ -269,6 +269,25 @@ async def test_kill_switch_read_only_and_stop(gw, keydir, router):
     assert [r.url.port for r in router.seen if r.method == "POST"] == [8104, 8104]  # only the two reads went out
 
 
+async def test_a_refused_card_fetch_says_why_and_names_the_incident(gw, keydir, router):
+    """Live in compose: with the kill switch on stop, investigate.py said only "No Agent Card"."""
+    from agents.common.a2a import discover
+    from agents.common.errors import AgentError
+    from tests.gateway_kit import GATEWAY
+
+    class Human:
+        async def headers(self, incident_id=None):
+            return {"authorization": f"Bearer {human(keydir)}", "X-OpsMesh-Incident": incident_id}
+
+    async with client(gw) as http:
+        await http.post("/kill-switch", json={"mode": "stop"}, headers={"authorization": f"Bearer {human(keydir)}"})
+        with pytest.raises(AgentError) as e:
+            await discover(http, f"{GATEWAY}/a2a/incident-commander", Human(), "inc-stop")
+    assert "kill switch is on (stop)" in e.value.message
+    card = [r for r in records(gw) if r["event"] == "card"][-1]
+    assert card["decision"] == "deny" and card["incident_id"] == "inc-stop"
+
+
 async def test_kill_switch_file_and_survives_restart(tmp_path, keys, keydir, router, policy):
     flag = tmp_path / "kill-switch"
     gw = make_gateway(tmp_path, keys, policy, router, kill_file=flag)

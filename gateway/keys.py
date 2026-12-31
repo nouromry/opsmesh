@@ -64,6 +64,50 @@ def ensure_keys(root: Path, agents: list[str], humans: list[str]) -> list[str]:
     return created
 
 
+def install_runtime_keys(root: Path, dest: Path, uid: int, gid: int) -> list[str]:
+    """docker compose: copy each service's keys into a volume, owned by the uid the services run as.
+
+    A bind mount keeps the host's owner and mode (0600, the host user), which uid 10001 in the
+    containers cannot read; Kubernetes solves the same problem with Secrets and fsGroup. The copies
+    are derived, so they are rewritten on every run. Layout: dest/gateway/ (what the gateway may
+    hold, flat as GatewayKeys.load wants it) and dest/agents/<name>/ (one agent's key), each
+    mounted by compose as its own subpath, so no service sees another's directory.
+    """
+    copies: list[tuple[Path, Path, int]] = []
+    for path in sorted((root / "gateway").glob("*.pem")):
+        copies.append((path, dest / "gateway" / path.name, 0o400 if not path.name.endswith(".pub.pem") else 0o444))
+    for agent_dir in sorted(p for p in (root / "agents").glob("*") if p.is_dir()):
+        for path in sorted(agent_dir.glob("*.pem")):
+            copies.append((path, dest / "agents" / agent_dir.name / path.name, 0o400))
+    directories = {dest, dest / "gateway", dest / "agents", *(d.parent for _, d, _ in copies)}
+    for directory in directories:
+        if directory.exists():
+            os.chmod(directory, 0o700)   # reopen what the last run closed (root does not need it)
+    installed = []
+    for src, dst, mode in copies:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            os.chmod(dst, 0o600)
+        dst.write_bytes(src.read_bytes())
+        os.chown(dst, uid, gid)
+        os.chmod(dst, mode)
+        installed.append(str(dst))
+    for directory in directories:
+        if directory.exists():
+            os.chown(directory, uid, gid)
+            os.chmod(directory, 0o500)
+    return installed
+
+
+def chown_tree(root: Path, uid: int, gid: int) -> None:
+    """Give keys made by a root init container back to the host user (Linux bind mounts)."""
+    for path in [root, *root.rglob("*")]:
+        try:
+            os.chown(path, uid, gid)
+        except OSError:
+            pass   # Docker Desktop bind mounts map ownership to the host user already
+
+
 @dataclass
 class GatewayKeys:
     issuer_private: bytes

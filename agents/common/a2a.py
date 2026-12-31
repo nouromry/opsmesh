@@ -145,6 +145,16 @@ def _origin(url: str) -> tuple[str, str]:
     return parts.scheme, parts.netloc
 
 
+async def _gateway_refusal(http: httpx.AsyncClient, base_url: str, headers: dict[str, str]) -> str | None:
+    """The SDK hides why a card fetch failed; the gateway says why (kill switch, scopes) in its error."""
+    try:
+        r = await http.get(f"{base_url.rstrip('/')}/.well-known/agent-card.json", headers=headers, timeout=10)
+        message = r.json().get("error", {}).get("message", "")
+    except Exception:
+        return None
+    return message if isinstance(message, str) and message.startswith("Denied by the OpsMesh gateway") else None
+
+
 async def discover(http: httpx.AsyncClient, base_url: str, auth: AuthHook | None = None,
                    incident_id: str | None = None) -> AgentCard:
     """Fetch an Agent Card. It may only point back at the host it came from."""
@@ -152,7 +162,8 @@ async def discover(http: httpx.AsyncClient, base_url: str, auth: AuthHook | None
     try:
         card = await A2ACardResolver(http, base_url).get_agent_card(http_kwargs={"headers": headers})
     except Exception as e:
-        raise AgentError(AGENT_UNAVAILABLE, f"No Agent Card at {base_url} ({type(e).__name__}).") from e
+        reason = await _gateway_refusal(http, base_url, headers)
+        raise AgentError(AGENT_UNAVAILABLE, reason or f"No Agent Card at {base_url} ({type(e).__name__}).") from e
     if any(_origin(i.url) != _origin(base_url) for i in card.supported_interfaces):
         raise AgentError(AGENT_UNAVAILABLE, f"The Agent Card at {base_url} points to a different host.")
     return card

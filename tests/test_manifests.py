@@ -210,6 +210,22 @@ def test_docker_compose_agents_cannot_reach_the_mcp_servers():
     assert members == {"gateway"} | set(agents)
 
 
+
+def test_docker_compose_mounts_each_service_only_its_own_keys():
+    """Only the one-shot keys step sees ./.keys; each service mounts its own subpath of runtime-keys."""
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    for name, svc in services.items():
+        binds = [v for v in svc.get("volumes", []) if isinstance(v, str) and v.startswith("./.keys")]
+        assert binds == ([] if name != "keys" else ["./.keys:/keys"]), name
+    def subpaths(name):
+        return [v["volume"]["subpath"] for v in services[name].get("volumes", [])
+                if isinstance(v, dict) and v.get("source") == "runtime-keys" and v.get("read_only")]
+    assert subpaths("gateway") == ["gateway"]
+    for agent in ["metrics-agent", "logs-agent", "incident-commander"]:
+        assert subpaths(agent) == [f"agents/{agent}"]
+    assert compose["x-agent"]["user"] == "10001:10001" and services["keys"]["network_mode"] == "none"
+
 @pytest.mark.parametrize("alert", [
     "HighErrorRate", "HighLatencyP95", "MemoryLeakSuspected", "ServiceDown",
     "PodCrashLooping", "PodOOMKilled", "DeploymentReplicasUnavailable",

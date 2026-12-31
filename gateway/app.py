@@ -525,6 +525,7 @@ class Gateway:
         if self.s.mode == "off":
             return await self.pass_through(call, f"{target}/.well-known/agent-card.json", b"", request)
         try:
+            call.incident = check_incident({k.lower(): v for k, v in request.headers.items()}, None)
             call.principal = self.authenticate(request)
             self.precheck(call)
             decision = await self.decide(call)

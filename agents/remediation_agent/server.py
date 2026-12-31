@@ -40,6 +40,7 @@ from agents.common.schema import (
 from agents.common.security import UNTRUSTED_RULES, wrap_untrusted
 from agents.common.specialist import resolve
 from agents.common.toolbox import ToolBox, with_tools
+from agents.common import telemetry
 from agents.common.trace import Trace, configure_logging
 from agents.identities import K8S_WRITE_TOOLS, REMEDIATION
 
@@ -250,6 +251,7 @@ def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | 
 
 def main() -> None:
     configure_logging()
+    telemetry.setup("remediation-agent")
     serve(build(), REMEDIATION.port)
 
 

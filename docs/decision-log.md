@@ -72,6 +72,7 @@ Optional fields, present only on some events:
 | `pin_status`, `pin_change`, `pin_hash`, `alert` | `pin` | A changed tool definition (`blocked`) or an approved re-pin (`repinned`). |
 | `kill_switch` | `kill_switch` | The new mode: `off`, `read-only` or `stop`. |
 | `alert` (+ details) | `alert` | `counters_mismatch` (`differences`), `kill_switch_mismatch`, `approval_interrupted` (`approval_id`), `audit_chain_broken` (`problems`). |
+| `trace_id` | `mcp`, `a2a`, `card`, `approval`, `execution` when the request carried a W3C trace context | 32 hex characters: the OpenTelemetry trace of the incident (Grafana links the Loki line to Jaeger). A correlation id, not evidence: the caller chose it, and a malformed one is left out. |
 
 ## Hash chain and checkpoints
 

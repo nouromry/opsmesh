@@ -13,7 +13,7 @@ x-agent: &agent
   env_file: [{path: .env, required: false}]   # API keys and budgets
   extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama on the host
   user: "10001:10001"   # as on Kubernetes; owns its key copy in runtime-keys
-  networks: [agents]   # the gateway is the only other member: no direct way to an MCP server
+  networks: [agents, traces]   # agents: the gateway is the only other member, no direct way to an MCP server
   depends_on: [gateway]
   restart: unless-stopped
 
@@ -23,6 +23,7 @@ x-agent-env: &agent-env
   OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
   GATEWAY_URL: http://gateway:8300
   OPSMESH_KEY_DIR: /run/opsmesh/keys
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318   # traces: ids, decisions, token counts; no prompts
 
 services:
   # ---------- ShopLite: the system the agents will look after ----------
@@ -63,17 +64,24 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
     volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
     ports: ["3000:3000"]
+  jaeger:   # traces, in memory only (Phase 5). Agents reach it on "traces" only: a sink that calls nothing.
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config", "/etc/jaeger/jaeger.yml"]
+    environment: {GOMEMLIMIT: 100MiB}
+    volumes: ["./k8s/observability/jaeger/jaeger.yml:/etc/jaeger/jaeger.yml:ro"]
+    networks: [default, traces]
+    ports: ["127.0.0.1:16686:16686", "127.0.0.1:4318:4318"]   # UI; OTLP for investigate.py on the host
 
   # ---------- MCP servers (read-only in Phase 1); only the gateway reaches them ----------
   metrics-mcp:
     build: {context: ., dockerfile: mcp_servers/Dockerfile}
     command: ["python", "-m", "mcp_servers.metrics.server"]
-    environment: {PROMETHEUS_URL: "http://prometheus:9090", PORT: "8101"}
+    environment: {PROMETHEUS_URL: "http://prometheus:9090", PORT: "8101", OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"}
     ports: ["127.0.0.1:8101:8101"]
   logs-mcp:
     build: {context: ., dockerfile: mcp_servers/Dockerfile}
     command: ["python", "-m", "mcp_servers.logs.server"]
-    environment: {LOKI_URL: "http://loki:3100", PORT: "8102"}
+    environment: {LOKI_URL: "http://loki:3100", PORT: "8102", OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"}
     ports: ["127.0.0.1:8102:8102"]
 
   # ---------- Governance gateway (Phase 4): the one way to the tools and the agents ----------
@@ -103,6 +111,7 @@ services:
       GATEWAY_PUBLIC_URLS: http://gateway:8300,http://localhost:8300
       LOKI_URL: http://loki:3100   # a copy of the decision log and its signed checkpoints
       APPROVERS_FILE: /etc/opsmesh/config/approvers.json   # the Slack allow-list: the gateway's, not the bot's
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     volumes:
       - {type: volume, source: runtime-keys, target: /run/opsmesh/gateway, read_only: true,
          volume: {subpath: gateway}}   # public keys and the issuer key only
@@ -176,6 +185,7 @@ services:
 
 networks:
   agents: {}
+  traces: {}   # agents -> Jaeger, and nothing else
 
 volumes:
   gateway-data: {}

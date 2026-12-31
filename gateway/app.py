@@ -30,6 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from agents.common import telemetry
 from agents.common.auth import INCIDENT_HEADER, INCIDENT_META
 from agents.common.schema import INCIDENT_ID
 from agents.identities import ALL as IDENTITIES
@@ -90,6 +91,7 @@ class Call:
     peer: str | None = None
     request_id: Any = None
     body: dict[str, Any] | None = None
+    span: Any = field(default=None, repr=False)  # OpenTelemetry span, ended when the call is recorded
 
 
 # ---------- parsing and header checks ----------
@@ -317,11 +319,52 @@ class Gateway:
             "decision_ms": decision_ms,
             "latency_ms": round((perf_counter() - call.started) * 1000, 1),
         } | extra
+        span, call.span = call.span, None
+        trace_id = telemetry.trace_id(span) if span is not None else None
+        if trace_id:
+            record["trace_id"] = trace_id   # Grafana links the decision log line to its trace
         written = self.log.write(record)
+        if span is not None:
+            self.end_span(span, written)
         self.counters.observe(written, self.kill)
         if written.get("event") == "kill_switch" and written.get("decision") == "allow":
             self.store.set("kill_switch_api", self.kill.api_mode)
         return written
+
+    # ----- tracing -----
+
+    def open_span(self, call: Call, *carriers: Any, name: str | None = None, parent: str | None = None) -> None:
+        """One span per governed call, a child of the caller's span (traceparent in _meta, A2A metadata or the
+        header), or of the approval it belongs to. Ended by record(), which adds the decision to it."""
+        if call.span is not None:
+            return
+        ctx = telemetry.extract_from({"traceparent": parent} if parent else None,
+                                     *(c if isinstance(c, dict) else None for c in carriers))
+        what = call.tool or call.peer or ""
+        call.span = telemetry.tracer.start_span(
+            name or f"gateway {call.method or call.protocol}{f' {what}' if what else ''}", context=ctx,
+            kind=telemetry.SpanKind.SERVER,
+            attributes=telemetry.attrs(route=call.route, method=call.method, tool=call.tool, peer=call.peer))
+
+    @staticmethod
+    def end_span(span: Any, record: dict[str, Any]) -> None:
+        span.set_attributes(telemetry.attrs(
+            incident_id=record.get("incident_id"), agent=record.get("agent"), principal=record.get("principal"),
+            tool=record.get("tool"), decision=record.get("decision"), risk=record.get("risk"), event=record.get("event"),
+            status=record.get("status"), forwarded=record.get("forwarded"), blocked=record.get("blocked"),
+            approval_id=record.get("approval_id"), seq=record.get("seq")))
+        if record.get("blocked") or (record.get("status") or 0) >= 500:
+            telemetry.fail(span, "denied" if record.get("blocked") else f"http_{record.get('status')}")
+        reasons = record.get("reasons") or []
+        if reasons and record.get("decision") != "allow":
+            span.set_attribute("opsmesh.reason", str(reasons[0])[:200])   # policy text, written by OpsMesh
+        span.end()
+
+    @staticmethod
+    def propagate(call: Call, carrier: dict[str, Any]) -> None:
+        """The upstream's span becomes a child of the gateway's. Only the trace context changes in the body."""
+        if call.span is not None and call.span.get_span_context().is_valid:
+            telemetry.inject_into(carrier, call.span)
 
     def alert(self, kind: str, reason: str, **fields: Any) -> dict[str, Any]:
         """Something a human must look at. A log record (and the dashboard's alert list), never a decision."""
@@ -405,6 +448,9 @@ class Gateway:
             body = strict_json(raw)
             call.request_id, call.method, call.body = body["id"], body["method"], body
             params = body.get("params") or {}
+            if isinstance(params, dict) and call.method == "tools/call" and isinstance(params.get("name"), str):
+                call.tool = params["name"]
+            self.open_span(call, params.get("_meta") if isinstance(params, dict) else None, headers)
             if call.method not in MCP_METHODS:
                 raise Rejected(403, f"MCP method {call.method} is not allowed", -32601)
             check_mcp_headers(headers, body)
@@ -456,7 +502,8 @@ class Gateway:
             incident_id=call.incident, agent=call.principal.name, route=call.route, tool=call.tool or "",
             args=call.args, token=str(call.args["confirm_token"]), dry=dry, risk=decision.risk,
             reasons=decision.reasons, request=call.body, now=self.clock(), ttl_s=self.s.approval_ttl_s,
-            started_by=self.store.started_by(call.incident))
+            started_by=self.store.started_by(call.incident),
+            traceparent=telemetry.traceparent(call.span) if call.span is not None else None)
         self.record(call, decision, forwarded=False, status=202, decision_ms=decision_ms, approval_id=approval.id,
                     requested_by=call.principal.name)
         detail = {"decision": "require_approval", "approval_id": approval.id, "expires_at": now_iso(approval.expires_at),
@@ -467,6 +514,9 @@ class Gateway:
 
     async def forward_mcp(self, call: Call, target: str, decision: Decision, decision_ms: float | None) -> Response:
         body = call.body or {}
+        meta = (body.get("params") or {}).get("_meta")
+        if isinstance(meta, dict):
+            self.propagate(call, meta)
         headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
                    "mcp-protocol-version": MCP_PROTOCOL_VERSION, "mcp-method": body["method"],
                    "x-opsmesh-caller": call.principal.name if call.principal else "-"}
@@ -604,7 +654,9 @@ class Gateway:
         if self.s.mode == "off":
             return await self.pass_through(call, f"{target}/.well-known/agent-card.json", b"", request)
         try:
-            call.incident = check_incident({k.lower(): v for k, v in request.headers.items()}, None)
+            lowered = {k.lower(): v for k, v in request.headers.items()}
+            self.open_span(call, lowered)
+            call.incident = check_incident(lowered, None)
             call.principal = self.authenticate(request)
             self.precheck(call)
             decision = await self.decide(call)
@@ -637,6 +689,8 @@ class Gateway:
             headers = _headers(request)
             body = strict_json(raw)
             call.request_id, call.method, call.body = body["id"], body["method"], body
+            message = (body.get("params") or {}).get("message") if isinstance(body.get("params"), dict) else None
+            self.open_span(call, message.get("metadata") if isinstance(message, dict) else None, headers)
             if call.method not in A2A_METHODS:
                 raise Rejected(403, f"A2A method {call.method} is not allowed", -32601)
             if headers.get("a2a-version") != A2A_VERSION:
@@ -667,6 +721,9 @@ class Gateway:
                    "x-opsmesh-caller": call.principal.name if call.principal else "-"}
         if call.incident:
             headers[INCIDENT_HEADER.lower()] = call.incident
+        message = (body.get("params") or {}).get("message")
+        if isinstance(message, dict) and isinstance(message.get("metadata", {}), dict):
+            self.propagate(call, message.setdefault("metadata", {}))
         try:
             r = await self.http.post(f"{target}/", content=json.dumps(body, separators=(",", ":")), headers=headers,
                                      timeout=self.s.a2a_timeout_s)
@@ -829,6 +886,10 @@ class Gateway:
         if approval is None:
             raise Rejected(404, "no such approval")
         call.route, call.tool, call.args, call.incident = approval.route, approval.tool, approval.args, approval.incident_id
+        self.open_span(call, name=f"approval {call.method} {approval.tool}", parent=approval.traceparent)
+        if call.span is not None:
+            call.span.set_attributes(telemetry.attrs(approval_id=approval.id, via=call.protocol if call.principal is None
+                                                     else ("slack" if call.principal.kind == "relay" else "cli")))
         if approval.status != "pending":
             by = f" by {approval.decided_by_name or approval.decided_by}" if approval.decided_by else ""
             raise Rejected(410 if approval.status == "expired" else 409, f"the approval is {approval.status}{by}")
@@ -887,10 +948,11 @@ class Gateway:
             setattr(approval, name, value)
         if not self.approvals.begin(approval):  # on disk: pending -> executing, exactly once
             return JSONResponse({"error": f"the approval is {approval.status}"}, status_code=409)
+        approved_in = telemetry.traceparent(call.span) if call.span is not None else None
         self.record(call, Decision("allow", decision.reasons, approval.risk), forwarded=False, status=200,
                     event="approval", approved_by=approver["id"], **fields)
         try:
-            await self.execute(approval, approver["id"])
+            await self.execute(approval, approver["id"], approved_in)
         except BaseException:  # a bug or a cancelled request: whether it reached Kubernetes is unknown
             if approval.status == "executing":
                 self.approvals.finish(approval, "unknown", "sending this change failed unexpectedly; it was not "
@@ -1013,13 +1075,16 @@ class Gateway:
         log.warning("separation of duties turned %s by %s", what, human.name)
         return JSONResponse({"runtime": self.policy_settings(), "pushed_to_opa": pushed})
 
-    async def execute(self, approval: Approval, approved_by: str) -> None:
+    async def execute(self, approval: Approval, approved_by: str, parent: str | None = None) -> None:
         """The gateway sends the stored request itself, after checking policy again with the approval."""
         agent = Principal("agent", approval.requested_by, frozenset(scopes_for(approval.requested_by, self.route_tools)))
         params = approval.request.get("params") or {}
         call = Call("mcp", approval.route, method="tools/call", tool=approval.tool, args=dict(params.get("arguments") or {}),
                     incident=approval.incident_id, principal=agent, request_id=approval.request.get("id"),
                     body=approval.request)
+        self.open_span(call, name=f"gateway execute {approval.tool}", parent=parent or approval.traceparent)
+        if call.span is not None:
+            call.span.set_attributes(telemetry.attrs(approval_id=approval.id, approved_by=approved_by))
         fields = {"approval_id": approval.id, "requested_by": approval.requested_by, "approved_by": approved_by,
                   "approved_by_name": approval.decided_by_name, "approved_via": approval.approved_via,
                   "executed_by": "gateway"}
@@ -1045,8 +1110,12 @@ class Gateway:
                    "x-opsmesh-caller": "gateway", "x-opsmesh-on-behalf-of": approval.requested_by}
         if approval.incident_id:
             headers[INCIDENT_HEADER.lower()] = approval.incident_id
+        request = json.loads(json.dumps(approval.request))   # the stored request; only its trace context changes
+        meta = (request.get("params") or {}).get("_meta")
+        if isinstance(meta, dict):
+            self.propagate(call, meta)
         try:
-            r = await self.http.post(target, content=json.dumps(approval.request, separators=(",", ":")), headers=headers)
+            r = await self.http.post(target, content=json.dumps(request, separators=(",", ":")), headers=headers)
             out = r.json()["result"]
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             return fail(Decision.deny(f"k8s-mcp could not be reached ({type(e).__name__})"), 502)

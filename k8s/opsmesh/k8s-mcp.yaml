@@ -27,6 +27,7 @@ spec:
           env:
             - {name: READ_PORT, value: "8103"}   # read tools only
             - {name: PORT, value: "8104"}        # read + two-step write tools
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://jaeger.observability:4318"}
             - name: K8S_MCP_CONFIRM_KEY          # HMAC key for confirm tokens; created by cluster_up.sh
               valueFrom: {secretKeyRef: {name: k8s-mcp-confirm-key, key: key}}
           ports:

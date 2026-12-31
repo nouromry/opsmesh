@@ -21,6 +21,7 @@ spec:
           env:
             - {name: PROMETHEUS_URL, value: "http://prometheus.observability:9090"}
             - {name: PORT, value: "8101"}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://jaeger.observability:4318"}
           ports: [{name: mcp, containerPort: 8101}]
           resources:
             requests: {cpu: 10m, memory: 64Mi}
@@ -58,6 +59,7 @@ spec:
           env:
             - {name: LOKI_URL, value: "http://loki.observability:3100"}
             - {name: PORT, value: "8102"}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://jaeger.observability:4318"}
           ports: [{name: mcp, containerPort: 8102}]
           resources:
             requests: {cpu: 10m, memory: 64Mi}

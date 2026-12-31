@@ -13,7 +13,7 @@ export PATH="$HOME/bin:$PATH"
 CLUSTER=opsmesh
 K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.37.4-k3s1}   # keep in step with the kubectl version
 SHOP_IMAGE=opsmesh/shop:1.0.0
-# Built here and imported into the node. Public images (Prometheus, Loki, Grafana,
+# Built here and imported into the node. Public images (Prometheus, Loki, Grafana, Jaeger,
 # kube-state-metrics; pinned in k8s/) are pulled by the node itself.
 GATEWAY_IMAGE=opsmesh/gateway:0.5.0
 IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.5.0 opsmesh/agents:0.5.0 "$GATEWAY_IMAGE"
@@ -53,15 +53,21 @@ if k3d cluster get "$CLUSTER" >/dev/null 2>&1 \
   echo "The cluster was made before Phase 4 (no gateway port). Run ./scripts/cluster_down.sh first."
   exit 1
 fi
+if k3d cluster get "$CLUSTER" >/dev/null 2>&1 \
+   && ! docker inspect -f '{{json .HostConfig.PortBindings}}' "k3d-$CLUSTER-server-0" 2>/dev/null | grep -q 31686; then
+  echo "The cluster was made before Phase 5 (no Jaeger port). Run ./scripts/cluster_down.sh first."
+  exit 1
+fi
 if ! k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
   # One server node, no load balancer container, no ingress or metrics-server. local-storage stays:
   # the gateway's decision log needs a volume that outlives its pod.
-  # Only the gateway, Prometheus and Grafana are reachable, and only from this machine.
+  # Only the gateway, Prometheus, Grafana and the Jaeger UI are reachable, and only from this machine.
   k3d cluster create "$CLUSTER" --image "$K3S_IMAGE" --servers 1 --agents 0 --no-lb --wait \
     --kubeconfig-update-default --kubeconfig-switch-context=false \
     --k3s-arg "--disable=traefik,servicelb,metrics-server@server:0" \
     -p "127.0.0.1:8300:30830@server:0:direct" -p "127.0.0.1:9090:30090@server:0:direct" \
-    -p "127.0.0.1:3000:30300@server:0:direct"
+    -p "127.0.0.1:3000:30300@server:0:direct" -p "127.0.0.1:16686:31686@server:0:direct" \
+    -p "127.0.0.1:4318:31318@server:0:direct"
 fi
 
 # Keys: made inside the gateway image, so the host needs no Python packages. Existing keys are kept.
@@ -123,4 +129,5 @@ echo
 kubectl -n opsmesh rollout restart deploy/gateway >/dev/null && kubectl -n opsmesh rollout status deploy/gateway --timeout=120s
 echo
 echo "Cluster ready. Gateway http://localhost:8300  Prometheus http://localhost:9090  Grafana http://localhost:3000"
+echo "Traces (Jaeger) http://localhost:16686   For investigate.py: export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318"
 echo "Your approver key: .keys/humans/${OPSMESH_HUMAN:-operator}.pem (scripts/approve.py, scripts/investigate.py)"

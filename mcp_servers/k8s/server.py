@@ -385,11 +385,14 @@ def build_server(kube: KubeAPI, signer: ConfirmSigner | None, read_only: bool = 
 def main() -> None:
     import uvicorn
 
+    from mcp_servers.common.telemetry import setup
+
     from mcp_servers.k8s.kube_client import KubeClient
 
     key = os.getenv("K8S_MCP_CONFIRM_KEY", "")
     if len(key) < 32:
         raise SystemExit("K8S_MCP_CONFIRM_KEY must be set (at least 32 characters); cluster_up.sh creates it")
+    setup("k8s-mcp")
     kube, signer = KubeClient(), ConfirmSigner(key.encode())
     host = os.getenv("HOST", "0.0.0.0")
     servers = [

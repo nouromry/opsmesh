@@ -7,3 +7,13 @@ datasources:
   - name: Loki
     type: loki
     url: http://loki:3100
+    jsonData:
+      derivedFields:   # a decision log line -> its trace
+        - name: trace_id
+          matcherRegex: '"trace_id":"([0-9a-f]{32})"'
+          datasourceUid: jaeger
+          url: "$${__value.raw}"
+  - name: Jaeger
+    type: jaeger
+    uid: jaeger
+    url: http://jaeger:16686

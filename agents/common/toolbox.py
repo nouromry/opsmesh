@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 
 from mcp import Client
 
+from agents.common import telemetry
 from agents.common.auth import INCIDENT_META, AuthHook
 from agents.common.errors import TOOLS_UNAVAILABLE, AgentError
 from agents.common.identity import McpAccess
@@ -23,12 +24,25 @@ class ToolBox:
     code_only: set[str] = field(default_factory=set)
     unavailable: list[str] = field(default_factory=list)  # endpoints that could not be opened
     incident_id: str | None = None
+    agent: str | None = None
 
     async def call(self, name: str, args: dict[str, Any]) -> Any:
         if name not in self._clients:
             raise KeyError(name)
         meta = {INCIDENT_META: self.incident_id} if self.incident_id else None  # the gateway ties the call to it
-        return await self._clients[name].call_tool(name, args, meta=meta)
+        # The MCP SDK puts this span's traceparent in _meta; arguments and results stay out of the trace.
+        with telemetry.span(f"tool {name}", kind=telemetry.SpanKind.CLIENT, incident_id=self.incident_id,
+                            agent=self.agent, tool=name) as s:
+            result = await self._clients[name].call_tool(name, args, meta=meta)
+            if getattr(result, "is_error", False):
+                telemetry.fail(s, "tool_error")
+            else:
+                held = (getattr(result, "structured_content", None) or {}).get("opsmesh_gateway") \
+                    if isinstance(getattr(result, "structured_content", None), dict) else None
+                if isinstance(held, dict) and held.get("decision"):
+                    s.set_attributes(telemetry.attrs(decision=held["decision"], approval_id=held.get("approval_id"),
+                                                     risk=held.get("risk")))
+            return result
 
 
 async def with_tools(endpoints: list[tuple[McpAccess, Any]], agent: str, fn: Callable[[ToolBox], Awaitable[T]],
@@ -40,7 +54,7 @@ async def with_tools(endpoints: list[tuple[McpAccess, Any]], agent: str, fn: Cal
     result: Any = None
     try:
         async with AsyncExitStack() as stack:
-            box = ToolBox(incident_id=incident_id)
+            box = ToolBox(incident_id=incident_id, agent=agent)
             for access, target in endpoints:
                 try:
                     http_auth = auth.mcp_auth(incident_id) if auth is not None and isinstance(target, str) else None

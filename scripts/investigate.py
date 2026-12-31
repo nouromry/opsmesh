@@ -32,6 +32,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # runs without `pip install -e .`
 
+from agents.common import telemetry  # noqa: E402
 from agents.common.a2a import AgentReply, call_agent, discover  # noqa: E402
 from agents.common.auth import AuthHook, CredentialError, HumanAuth  # noqa: E402
 from agents.common.errors import RATE_LIMITED, AgentError  # noqa: E402
@@ -53,9 +54,16 @@ async def investigate(
 ) -> AgentReply:
     incident_id = incident_id or new_incident_id()
     payload = {"alert": alert, "window_minutes": window_minutes, "incident_id": incident_id}
-    async with httpx.AsyncClient() as http:
-        card = await discover(http, url, auth, incident_id)
-        return await call_agent(http, card, payload, timeout_s, auth, incident_id)
+    human = getattr(auth, "human", None)
+    # The root of the incident's trace: everything below (agents, LLM calls, gateway decisions, MCP tools,
+    # the approval and the execution) shares its trace id.
+    with telemetry.span("investigate", kind=telemetry.SpanKind.CLIENT, incident_id=incident_id, human=human) as s:
+        async with httpx.AsyncClient() as http:
+            card = await discover(http, url, auth, incident_id)
+            reply = await call_agent(http, card, payload, timeout_s, auth, incident_id)
+        service = reply.data.get("root_cause_service")  # a service name; the root-cause sentence may quote logs
+        s.set_attributes(telemetry.attrs(root_cause_service=service if isinstance(service, str) else None))
+        return reply
 
 
 async def wait_for_approval(approval_id: str, auth: HumanAuth, gateway: str = GATEWAY_URL, poll_s: float = 3,
@@ -128,11 +136,15 @@ def main() -> int:
         return 1
     incident = args.incident or new_incident_id()
     print(f"Investigating {incident} via {args.url} as {auth.human} ...", file=sys.stderr)
+    tracing = telemetry.setup("investigate")
     try:
         reply = asyncio.run(investigate(args.alert, args.window, args.url, args.timeout, auth, incident))
     except AgentError as e:
         print(f"Investigation failed ({e.code}): {e.message}\nLLM calls used: {e.llm_calls}", file=sys.stderr)
         return 2 if e.code == RATE_LIMITED else 1
+    finally:
+        if tracing:
+            telemetry.flush()
     print(json.dumps(reply.data, indent=2, ensure_ascii=False) if args.json else reply.markdown, flush=True)
     return follow_approval(reply.data, auth, args.gateway) if args.apply else 0
 

@@ -12,6 +12,7 @@ from agents.common.llm import LLM, LiteLLMClient
 from agents.common.loop import Budget
 from agents.common.identity import AgentIdentity
 from agents.common.specialist import Specialist, resolve
+from agents.common import telemetry
 from agents.common.trace import configure_logging
 from agents.identities import METRICS
 
@@ -73,6 +74,7 @@ def build(llm: LLM | None = None, mcp: dict[str, Any] | None = None, url: str | 
 
 def main() -> None:
     configure_logging()
+    telemetry.setup("metrics-agent")
     serve(build(), PORT)
 
 

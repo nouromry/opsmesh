@@ -136,6 +136,9 @@ def _check_promql(promql: str) -> None:
 
 
 def main() -> None:
+    from mcp_servers.common.telemetry import setup
+
+    setup("metrics-mcp")
     build_server().run(
         "streamable-http",
         host=os.getenv("HOST", "0.0.0.0"),

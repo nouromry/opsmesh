@@ -13,6 +13,7 @@ import os
 import uvicorn
 
 from agents.commander import server as commander
+from agents.common import telemetry
 from agents.common.trace import configure_logging
 from agents.identities import ALL
 from agents.logs_agent import server as logs_agent
@@ -29,6 +30,7 @@ BUILDERS = {
 
 def main() -> None:
     configure_logging()
+    telemetry.setup("opsmesh-agents")
     names = [n.strip() for n in os.getenv("AGENTS", ",".join(BUILDERS)).split(",") if n.strip()]
     unknown = set(names) - set(BUILDERS)
     if unknown:

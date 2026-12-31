@@ -135,6 +135,9 @@ def build_server(loki: LokiAPI | None = None) -> MCPServer:
 
 
 def main() -> None:
+    from mcp_servers.common.telemetry import setup
+
+    setup("logs-mcp")
     build_server().run(
         "streamable-http",
         host=os.getenv("HOST", "0.0.0.0"),

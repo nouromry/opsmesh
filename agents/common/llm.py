@@ -15,6 +15,7 @@ from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from agents.common import telemetry
 from agents.common.errors import LLM_FAILED, RATE_LIMITED, AgentError
 
 DEFAULT_MODEL = "gemini/gemini-3.8-flash"
@@ -34,6 +35,8 @@ class LLMReply:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     tokens: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
     # Assistant message to send back on the next turn. Kept exactly as the provider returned it:
     # Gemini 3 rejects the next turn if its thought signatures are missing.
     message: dict[str, Any] = field(default_factory=dict)
@@ -98,6 +101,8 @@ class LiteLLMClient:
                 for c in (msg.tool_calls or [])
             ],
             tokens=getattr(usage, "total_tokens", 0) or 0,
+            input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+            output_tokens=getattr(usage, "completion_tokens", 0) or 0,
             message=msg.model_dump(exclude_none=True),
         )
 
@@ -121,7 +126,8 @@ def _friendly(e: Exception, model: str) -> AgentError:
 
 
 class MeteredLLM:
-    """Wraps an LLM for one request and counts calls and tokens, including calls that fail."""
+    """Wraps an LLM for one request and counts calls and tokens, including calls that fail.
+    Each call is one span: model, token counts and latency; the prompt only with OTEL_CAPTURE_PROMPTS."""
 
     def __init__(self, inner: LLM):
         self.inner = inner
@@ -133,7 +139,11 @@ class MeteredLLM:
         self, messages: list[dict], tools: list[dict] | None = None, json_mode: bool = False
     ) -> LLMReply:
         self.calls += 1
-        reply = await self.inner.complete(messages, tools, json_mode)
+        with telemetry.span(f"llm {self.model}", kind=telemetry.SpanKind.CLIENT, llm_call=self.calls) as s:
+            s.set_attribute("gen_ai.operation.name", "chat")
+            s.set_attribute("gen_ai.request.model", self.model)
+            reply = await self.inner.complete(messages, tools, json_mode)
+            telemetry.record_llm(s, self.model, reply, messages)
         self.tokens += reply.tokens
         return reply
 

@@ -1,0 +1,51 @@
+# Jaeger v2, one binary, traces in memory only (jaeger/jaeger.yml): OTLP/HTTP on 4318 from the OpsMesh
+# pods, the UI on localhost:16686. About 15 MB idle; max_traces bounds it. A restart drops the traces:
+# the hash-chained decision log, not the traces, is the record of what happened.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels: {app: jaeger}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: jaeger}
+  template:
+    metadata:
+      labels: {app: jaeger}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001}
+      containers:
+        - name: jaeger
+          image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+          args: [--config, /etc/jaeger/jaeger.yml]
+          env:
+            - {name: GOMEMLIMIT, value: 100MiB}   # the Go runtime collects before the container limit
+          ports:
+            - {name: otlp-http, containerPort: 4318}
+            - {name: ui, containerPort: 16686}
+            - {name: health, containerPort: 13133}
+          readinessProbe:
+            httpGet: {path: /status, port: health}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/jaeger}
+      volumes:
+        - name: config
+          configMap: {name: jaeger-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+spec:
+  type: NodePort
+  selector: {app: jaeger}
+  ports:
+    - {name: otlp-http, port: 4318, targetPort: otlp-http, nodePort: 31318}   # localhost:4318, for investigate.py
+    - {name: ui, port: 16686, targetPort: ui, nodePort: 31686}   # localhost:16686

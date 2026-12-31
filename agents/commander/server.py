@@ -33,6 +33,7 @@ from agents.common.schema import (
     SpecialistRequest,
 )
 from agents.common.security import UNTRUSTED_RULES, find_injections, wrap_untrusted
+from agents.common import telemetry
 from agents.common.trace import Trace, configure_logging
 from agents.identities import COMMANDER
 
@@ -272,6 +273,7 @@ def build(llm: LLM | None = None, agent_urls: list[str] | None = None, http: htt
 
 def main() -> None:
     configure_logging()
+    telemetry.setup("incident-commander")
     serve(build(), PORT)
 
 

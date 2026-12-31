@@ -32,6 +32,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from agents.common import telemetry
 from agents.common.auth import INCIDENT_META, AuthHook, CredentialError
 from agents.common.errors import AGENT_UNAVAILABLE, BAD_REQUEST, INTERNAL, AgentError
 
@@ -71,12 +72,23 @@ def build_card(name: str, description: str, url: str, skills: list[AgentSkill]) 
 
 
 class HandlerExecutor(AgentExecutor):
-    """Runs a plain async function as an A2A task and publishes its output as an artifact."""
+    """Runs a plain async function as an A2A task and publishes its output as an artifact.
+    The task is one span, a child of the caller's (the traceparent in the message metadata)."""
 
-    def __init__(self, handler: Handler):
+    def __init__(self, handler: Handler, agent: str = "agent"):
         self.handler = handler
+        self.agent = agent
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        metadata = dict(context.message.metadata) if context.message and context.message.metadata else {}
+        incident = metadata.get(INCIDENT_META) if isinstance(metadata.get(INCIDENT_META), str) else None
+        with telemetry.span(f"agent {self.agent}", kind=telemetry.SpanKind.SERVER,
+                            parent=telemetry.extract_from(metadata), incident_id=incident, agent=self.agent) as s:
+            outcome = await self._execute(context, event_queue)
+            if outcome:
+                telemetry.fail(s, outcome)
+
+    async def _execute(self, context: RequestContext, event_queue: EventQueue) -> str | None:
         task = context.current_task
         if task is None:
             task = new_task_from_user_message(context.message)
@@ -101,9 +113,10 @@ class HandlerExecutor(AgentExecutor):
                 parts.append(new_text_part(out.markdown, "text/markdown"))
             await updater.add_artifact(parts, name=out.name)
             await updater.complete()
-            return
+            return None
         detail = {"error": error.code, "llm_calls": error.llm_calls}
         await updater.failed(updater.new_agent_message([new_text_part(error.message), new_data_part(detail)]))
+        return error.code
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
@@ -115,7 +128,7 @@ def build_app(card: AgentCard, handler: Handler, auth: AuthHook | None = None) -
 
     auth = auth or AUTH
     card = auth.sign_card(card)
-    request_handler = DefaultRequestHandler(HandlerExecutor(handler), InMemoryTaskStore(), card)
+    request_handler = DefaultRequestHandler(HandlerExecutor(handler, card.name), InMemoryTaskStore(), card)
     return Starlette(
         routes=[
             Route("/health", health),
@@ -158,7 +171,7 @@ async def _gateway_refusal(http: httpx.AsyncClient, base_url: str, headers: dict
 async def discover(http: httpx.AsyncClient, base_url: str, auth: AuthHook | None = None,
                    incident_id: str | None = None) -> AgentCard:
     """Fetch an Agent Card. It may only point back at the host it came from."""
-    headers = await _headers(auth, incident_id)
+    headers = telemetry.inject_into(dict(await _headers(auth, incident_id)))
     try:
         card = await A2ACardResolver(http, base_url).get_agent_card(http_kwargs={"headers": headers})
     except Exception as e:
@@ -183,6 +196,9 @@ async def call_agent(
     message = new_message([new_data_part(payload, "application/json")], role=Role.ROLE_USER)
     if incident_id:
         message.metadata.update({INCIDENT_META: incident_id})
+    carrier = telemetry.inject_into({})  # W3C trace context, in the message metadata (not a header)
+    if carrier:
+        message.metadata.update(carrier)
     request = SendMessageRequest(message=message)
     task: Task | None = None
     context = ClientCallContext(timeout=timeout_s, service_parameters=await _headers(auth, incident_id))

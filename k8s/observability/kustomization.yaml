@@ -6,8 +6,12 @@ resources:
   - kube-state-metrics.yaml
   - loki.yaml
   - grafana.yaml
+  - jaeger.yaml
 configMapGenerator:
   - name: prometheus-config
     files:
       - prometheus/prometheus.yml
       - prometheus/alerts.yml   # also used by docker-compose (lite mode)
+  - name: jaeger-config
+    files:
+      - jaeger/jaeger.yml   # also used by docker-compose

@@ -99,6 +99,12 @@ class Approval:
     decided_by_name: str | None = None  # from the gateway's allow-list for Slack users
     slack_display_name: str | None = None   # as the relay reported it (not trusted, only recorded)
     slack: dict[str, Any] | None = None     # where the bot posted it: {channel, ts, shown_status}
+    traceparent: str | None = None          # W3C trace context of the held call: approval and execution join it
+
+    @property
+    def trace_id(self) -> str | None:
+        parts = (self.traceparent or "").split("-")
+        return parts[1] if len(parts) == 4 and len(parts[1]) == 32 else None
 
     @property
     def target(self) -> str:
@@ -118,7 +124,7 @@ class Approval:
             "expires_at": now_iso(self.expires_at), "decided_by": self.decided_by,
             "decided_at": now_iso(self.decided_at) if self.decided_at else None, "message": self.message,
             "result": self.result, "started_by": self.started_by, "approved_via": self.approved_via,
-            "decided_by_name": self.decided_by_name, "review_hash": self.review_hash,
+            "decided_by_name": self.decided_by_name, "review_hash": self.review_hash, "trace_id": self.trace_id,
         }
 
     def relay_view(self, confirm_risks: tuple[str, ...] = ("high",)) -> dict[str, Any]:
@@ -159,13 +165,13 @@ class Approvals:
 
     def create(self, *, incident_id: str | None, agent: str, route: str, tool: str, args: dict[str, Any],
                token: str, dry: DryRun, risk: str, reasons: list[str], request: dict[str, Any], now: float,
-               ttl_s: int, started_by: str | None = None) -> Approval:
+               ttl_s: int, started_by: str | None = None, traceparent: str | None = None) -> Approval:
         approval = Approval(
             id=f"apr-{uuid.uuid4().hex[:12]}", incident_id=incident_id, requested_by=agent, route=route, tool=tool,
             args={k: v for k, v in args.items() if k != "confirm_token"}, args_hash=dry.args_hash,
             token_hash=token_hash(token), diff=dry.diff, risk=risk, reasons=reasons, created_at=now,
             expires_at=min(dry.expires_at, now + ttl_s), replicas_before=dry.replicas_before, request=request,
-            started_by=started_by,
+            started_by=started_by, traceparent=traceparent,
         )
         self.items[approval.id] = approval
         self.save(approval)

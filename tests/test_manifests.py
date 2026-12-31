@@ -183,10 +183,15 @@ def test_every_agent_has_its_own_cluster_internal_service():
 
 
 def test_the_gateway_is_the_only_way_in_from_this_machine():
-    node_ports = {o["metadata"]["name"] for p, o in objects() if o["kind"] == "Service" and o["spec"].get("type") == "NodePort"}
-    assert node_ports == {"gateway", "prometheus", "grafana"}
+    node_ports = {o["metadata"]["name"]: o for p, o in objects()
+                  if o["kind"] == "Service" and o["spec"].get("type") == "NodePort"}
+    assert set(node_ports) == {"gateway", "prometheus", "grafana", "jaeger"}
+    # Jaeger: its UI and OTLP (for investigate.py's root span) only. It calls nothing, it only stores spans.
+    assert {p["name"] for p in node_ports["jaeger"]["spec"]["ports"]} == {"ui", "otlp-http"}
     script = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
     assert "127.0.0.1:8300:30830" in script and "8201" not in script
+    mapped = re.findall(r'-p "([^"]+)"', script)
+    assert all(m.startswith("127.0.0.1:") for m in mapped) and len(mapped) == 5   # this machine only
 
 
 def test_opa_is_a_localhost_sidecar_and_the_gateway_fails_closed():
@@ -241,10 +246,13 @@ def test_docker_compose_agents_cannot_reach_the_mcp_servers():
     services = compose["services"]
     agents = ["metrics-agent", "logs-agent", "incident-commander"]
     for name in agents:
-        assert services[name].get("networks", compose["x-agent"]["networks"]) == ["agents"]
+        assert services[name].get("networks", compose["x-agent"]["networks"]) == ["agents", "traces"]
         assert "ports" not in services[name]
     members = {n for n, s in services.items() if "agents" in (s.get("networks") or [])}
     assert members == {"gateway"} | set(agents)
+    # traces: the agents and Jaeger only. Jaeger does not route between networks: it receives spans.
+    tracing = {n for n, s in services.items() if "traces" in (s.get("networks") or [])}
+    assert tracing == {"jaeger"} | set(agents) and services["jaeger"]["networks"] == ["default", "traces"]
 
 
 
@@ -276,3 +284,19 @@ def test_alert_rules(alert):
 def test_docker_compose_uses_the_same_alert_rules():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "./k8s/observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml" in compose
+
+
+def test_every_opsmesh_service_traces_to_jaeger_and_jaeger_is_pinned_and_bounded():
+    endpoint = "http://jaeger.observability:4318"
+    for name in ("gateway", "agents-readonly", "remediation-agent", "metrics-mcp", "logs-mcp", "k8s-mcp"):
+        assert env_of(name)["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint, name
+        assert "OTEL_CAPTURE_PROMPTS" not in env_of(name), name   # prompts never leave a pod by default
+    jaeger = deployment("jaeger")
+    (c,) = jaeger["spec"]["template"]["spec"]["containers"]
+    assert re.fullmatch(r"jaegertracing/jaeger:2\.\d+\.\d+@sha256:[0-9a-f]{64}", c["image"])
+    assert c["resources"]["limits"]["memory"] == "128Mi"
+    config = yaml.safe_load((K8S / "observability/jaeger/jaeger.yml").read_text(encoding="utf-8"))
+    assert config["extensions"]["jaeger_storage"]["backends"]["memstore"]["memory"]["max_traces"] <= 5000
+    assert list(config["receivers"]["otlp"]["protocols"]) == ["http"]
+    grafana = (K8S / "observability/grafana.yaml").read_text(encoding="utf-8")
+    assert "type: jaeger" in grafana and "datasourceUid: jaeger" in grafana   # Loki line -> trace

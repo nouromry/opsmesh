@@ -7,3 +7,6 @@
 build
 dist
 .keys
+dashboard/node_modules
+dashboard/.next
+dashboard/out

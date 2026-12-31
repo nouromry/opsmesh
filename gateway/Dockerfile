@@ -1,3 +1,14 @@
+# The read-only dashboard: built here, served by the gateway as static files (no Node in the cluster).
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS dashboard
+WORKDIR /build
+ENV NEXT_TELEMETRY_DISABLED=1 npm_config_fund=false npm_config_audit=false npm_config_update_notifier=false
+COPY dashboard/package.json dashboard/package-lock.json ./
+# Exactly the locked versions (integrity-checked); no package may run an install script.
+RUN npm ci --ignore-scripts
+COPY dashboard/ ./
+# The token tests and the export checks fail the build, not just a CI job.
+RUN node --test "tests/*.test.ts" && npx next build && node scripts/check-build.mjs out
+
 FROM python:3.12-slim
 WORKDIR /app
 # Only what the gateway imports: no LiteLLM, no MCP SDK, no Kubernetes client (about 60 MB in memory).
@@ -11,6 +22,8 @@ COPY agents/identities.py ./agents/identities.py
 COPY agents/common ./agents/common
 COPY gateway ./gateway
 COPY scripts/keys.py ./scripts/keys.py
+COPY --from=dashboard /build/out ./dashboard
+ENV DASHBOARD_DIR=/app/dashboard
 RUN useradd -m -u 10001 gateway && chown -R gateway /app && mkdir /data && chown gateway /data   # decision log
 USER gateway
 ENV PYTHONUNBUFFERED=1

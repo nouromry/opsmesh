@@ -199,6 +199,12 @@ def test_opa_is_a_localhost_sidecar_and_the_gateway_fails_closed():
     assert "persistentVolumeClaim" in volumes["data"]  # the decision log outlives the pod
 
 
+def test_the_gateway_ships_its_log_and_checkpoints_to_loki():
+    assert env_of("gateway")["LOKI_URL"] == "http://loki.observability:3100"
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["gateway"]["environment"]["LOKI_URL"] == "http://loki:3100"
+
+
 def test_docker_compose_agents_cannot_reach_the_mcp_servers():
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = compose["services"]

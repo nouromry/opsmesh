@@ -52,6 +52,7 @@ spec:
             - {name: OPA_URL, value: "http://127.0.0.1:8181"}
             - {name: GATEWAY_PUBLIC_URLS, value: "http://gateway:8300,http://localhost:8300"}
             - {name: KILL_SWITCH_FILE, value: /etc/opsmesh/kill-switch/mode}
+            - {name: LOKI_URL, value: "http://loki.observability:3100"}   # copy of the log and its checkpoints
           ports: [{name: http, containerPort: 8300}]
           readinessProbe:   # ready only when OPA gives real decisions
             httpGet: {path: /ready, port: http}

@@ -101,6 +101,7 @@ services:
       POLICY_DIR: /policies
       OPA_URL: http://127.0.0.1:8181
       GATEWAY_PUBLIC_URLS: http://gateway:8300,http://localhost:8300
+      LOKI_URL: http://loki:3100   # a copy of the decision log and its signed checkpoints
     volumes:
       - {type: volume, source: runtime-keys, target: /run/opsmesh/gateway, read_only: true,
          volume: {subpath: gateway}}   # public keys and the issuer key only

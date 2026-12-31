@@ -339,7 +339,8 @@ async def test_the_kill_switch_survives_in_sqlite_too(new_gateway, keydir):
     (first.s.data_dir / "decisions.jsonl").unlink()
     restarted = new_gateway()
     assert restarted.kill.mode() == "read-only"
-    assert [r["alert"] for r in records(restarted) if r["event"] == "alert"] == ["kill_switch_mismatch"]
+    alerts = [r["alert"] for r in records(restarted) if r["event"] == "alert"]
+    assert alerts == ["kill_switch_mismatch", "audit_chain_broken"]   # SQLite remembers the signed head
 
 
 # ---------------- end to end: investigate.py -> commander -> agents -> k8s-mcp, all through the gateway ----------------

@@ -68,7 +68,7 @@ def test_keys_are_created_once_and_never_overwritten(tmp_path):
     created = ensure_keys(tmp_path, ["metrics-agent"], ["alice"])
     assert {p.replace("\\", "/").split(str(tmp_path).replace("\\", "/"))[1] for p in created} == {
         "/gateway/issuer.pem", "/agents/metrics-agent/metrics-agent.pem", "/gateway/agent-metrics-agent.pub.pem",
-        "/humans/alice.pem", "/gateway/human-alice.pub.pem"}
+        "/humans/alice.pem", "/gateway/human-alice.pub.pem", "/gateway/audit.pem", "/audit/audit.pub.pem"}
     before = (tmp_path / "gateway" / "issuer.pem").read_bytes()
     assert ensure_keys(tmp_path, ["metrics-agent"], ["alice"]) == []
     assert (tmp_path / "gateway" / "issuer.pem").read_bytes() == before
@@ -91,7 +91,7 @@ def test_compose_key_install_gives_each_service_only_its_own_keys(tmp_path):
     install_runtime_keys(tmp_path / "src", tmp_path / "rt", uid, gid)   # a second run rewrites the copies
     gw = tmp_path / "rt" / "gateway"
     assert sorted(p.name for p in gw.iterdir()) == [
-        "agent-logs-agent.pub.pem", "agent-metrics-agent.pub.pem", "human-alice.pub.pem", "issuer.pem"]
+        "agent-logs-agent.pub.pem", "agent-metrics-agent.pub.pem", "audit.pem", "human-alice.pub.pem", "issuer.pem"]
     assert stat.S_IMODE((gw / "issuer.pem").stat().st_mode) == 0o400
     agent = tmp_path / "rt" / "agents" / "metrics-agent"
     assert [p.name for p in agent.iterdir()] == ["metrics-agent.pem"]

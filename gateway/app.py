@@ -19,6 +19,7 @@ import logging
 import re
 import sys
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -34,11 +35,12 @@ from agents.common.schema import INCIDENT_ID
 from agents.identities import ALL as IDENTITIES
 from agents.identities import K8S_WRITE_TOOLS
 from gateway.approvals import Approval, Approvals, DryRun, args_hash
+from gateway.audit import AuditSigner, LokiShipper, verify
 from gateway.cards import CardRejected, verify_card
 from gateway.config import Settings, policy_version
 from gateway.decisions import DecisionLog, now_iso
 from gateway.issuer import Issuer
-from gateway.keys import GatewayKeys
+from gateway.keys import GatewayKeys, public_pem
 from gateway.pins import PinStore, diff, pin_of
 from gateway.policy import Decision, Policy
 from gateway.registry import A2A_UPSTREAMS, HUMAN_A2A_PEERS, MCP_UPSTREAMS, scopes_for, upstream
@@ -178,8 +180,11 @@ class Gateway:
         self.route_tools = self.pins.route_tools()
         self.issuer = Issuer(keys.issuer_private, keys.agents, lambda a: scopes_for(a, self.route_tools), clock=clock)
         self.auth = Authenticator(keys.issuer_public, keys.humans, frozenset(IDENTITIES), clock)
-        self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream)
+        self.log = DecisionLog(settings.data_dir / "decisions.jsonl", log_stream, AuditSigner(keys.audit_private),
+                               settings.audit_checkpoint_every,
+                               LokiShipper(settings.loki_url) if settings.loki_url else None, clock)
         self.store = Store(settings.data_dir / "gateway.db")
+        self.log.on_checkpoint = lambda cp: self.store.set("audit_head", cp)
         self.kill = KillSwitch(settings.kill_switch_file)
         self.counters = Counters()
         replayed = 0
@@ -193,6 +198,7 @@ class Gateway:
         self.approvals = Approvals(self.store, clock())
         self._approving = asyncio.Lock()
         self.cross_check()
+        self.check_audit()
 
     # ----- shared steps -----
 
@@ -308,6 +314,27 @@ class Gateway:
         return self.record(Call("admin", "/gateway", method=kind, principal=GATEWAY, incident=fields.pop("incident", None)),
                            Decision("alert", [reason], "high"), forwarded=False, status=0, event="alert", alert=kind,
                            blocked=False, **fields)
+
+    def audit_report(self, extra_checkpoints: list[dict[str, Any]] | None = None):
+        path, cps = self.log.path, self.log.checkpoints_path
+        lines = path.read_text(encoding="utf-8").splitlines() if path and path.exists() else []
+        checkpoints = cps.read_text(encoding="utf-8").splitlines() if cps and cps.exists() else []
+        checkpoints += [json.dumps(c) for c in extra_checkpoints or []]
+        return verify(lines, checkpoints, public_pem(self.keys.audit_private))
+
+    def check_audit(self) -> None:
+        """On start: verify the chain and its checkpoints, plus the last head SQLite saw. Then sign the head."""
+        head = self.store.get("audit_head")
+        report = self.audit_report([head] if head else None)
+        # No checkpoint at all, and none in SQLite either: a crash before the first one, not tampering.
+        problems = [p for p in report.problems if p.kind != "unsigned"]
+        if problems:
+            self.alert("audit_chain_broken", f"the decision log failed verification: {problems[0].detail}",
+                       problems=[p.detail for p in problems[:10]])
+        self.log.checkpoint()
+
+    def close(self) -> None:
+        self.log.close()
 
     def cross_check(self) -> None:
         """On start: SQLite against the decision log. Any difference is an alert; the stricter value wins."""
@@ -902,4 +929,10 @@ class Gateway:
 
     def app(self) -> Starlette:
         catch_all = Route("/{path:path}", self.unknown, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
-        return Starlette(routes=[*self.routes(), catch_all])
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            yield
+            self.close()   # signs the tail of the decision log on a clean shutdown (SIGTERM included)
+
+        return Starlette(routes=[*self.routes(), catch_all], lifespan=lifespan)

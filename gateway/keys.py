@@ -3,6 +3,8 @@
 Layout of the key directory (default .keys/):
 
     gateway/issuer.pem                  issuer signing key            -> gateway only
+    gateway/audit.pem                   audit checkpoint signing key  -> gateway only (nothing else)
+    audit/audit.pub.pem                 its public key                -> scripts/verify_audit.py
     gateway/agent-<name>.pub.pem        each agent's public key       -> gateway
     gateway/human-<name>.pub.pem        each human's public key       -> gateway
     agents/<name>/<name>.pem            each agent's private key      -> that agent only
@@ -57,6 +59,7 @@ def ensure_keys(root: Path, agents: list[str], humans: list[str]) -> list[str]:
     if not issuer.exists():
         _write(issuer, new_private_key(), private=True)
         created.append(str(issuer))
+    pair(root / "gateway" / "audit.pem", root / "audit" / "audit.pub.pem")
     for name in agents:
         pair(root / "agents" / name / f"{name}.pem", root / "gateway" / f"agent-{name}.pub.pem")
     for name in humans:
@@ -113,6 +116,7 @@ class GatewayKeys:
     issuer_private: bytes
     agents: dict[str, bytes] = field(default_factory=dict)  # name -> public PEM
     humans: dict[str, bytes] = field(default_factory=dict)
+    audit_private: bytes = b""  # signs the decision log's checkpoints (gateway/audit.py)
 
     @property
     def issuer_public(self) -> bytes:
@@ -124,7 +128,10 @@ class GatewayKeys:
         issuer = directory / "issuer.pem"
         if not issuer.exists():
             raise SystemExit(f"no issuer key at {issuer}; run scripts/keys.py")
-        keys = cls(issuer.read_bytes())
+        audit = directory / "audit.pem"
+        if not audit.exists():
+            raise SystemExit(f"no audit key at {audit}; run scripts/keys.py (the decision log cannot be signed)")
+        keys = cls(issuer.read_bytes(), audit_private=audit.read_bytes())
         for path in sorted(directory.glob("*.pub.pem")):
             kind, _, name = path.name.removesuffix(".pub.pem").partition("-")
             if kind == "agent":

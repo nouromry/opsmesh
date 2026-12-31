@@ -67,6 +67,8 @@ class Settings:
     max_body_bytes: int = 256 * 1024
     mcp_timeout_s: float = 60
     a2a_timeout_s: float = 900
+    loki_url: str | None = None  # a copy of every decision line and checkpoint (gateway/audit.py)
+    audit_checkpoint_every: int = 100
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -88,4 +90,8 @@ class Settings:
             s.kill_switch_file = Path(v)
         if v := env.get("APPROVAL_TTL_S"):
             s.approval_ttl_s = int(v)
+        if v := env.get("LOKI_URL"):
+            s.loki_url = v.rstrip("/")
+        if v := env.get("AUDIT_CHECKPOINT_EVERY"):
+            s.audit_checkpoint_every = int(v)
         return s

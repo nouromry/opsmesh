@@ -5,8 +5,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import ipaddress
+import json
+
 import pytest
 import yaml
+
+from scripts import egress_ranges
 
 ROOT = Path(__file__).parents[1]
 K8S = ROOT / "k8s"
@@ -119,8 +124,8 @@ AGENT_PODS = {"agents-readonly": {"incident-commander", "metrics-agent", "logs-a
 def test_only_the_gateway_reaches_mcp_servers_and_agents():
     policies = {o["metadata"]["name"]: o["spec"] for _, o in objects() if o["kind"] == "NetworkPolicy"}
     assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only", "approvals-bot-no-ingress",
-                             "agents-egress", "jaeger-ingress"}
-    for tested_elsewhere in ("approvals-bot-no-ingress", "agents-egress", "jaeger-ingress"):   # their own tests
+                             "agents-egress", "agents-egress-ollama", "jaeger-ingress"}
+    for tested_elsewhere in ("approvals-bot-no-ingress", "agents-egress", "agents-egress-ollama", "jaeger-ingress"):
         policies.pop(tested_elsewhere)
     mcp = policies["mcp-servers-from-gateway-only"]
     assert mcp["podSelector"]["matchExpressions"][0]["values"] == ["metrics-mcp", "logs-mcp", "k8s-mcp"]
@@ -363,8 +368,7 @@ def test_cluster_agents_may_connect_only_to_the_gateway_dns_jaeger_ingest_and_ou
         (peer,) = rule["to"]
         if "ipBlock" in peer:
             assert peer["ipBlock"]["cidr"] == "0.0.0.0/0"
-            assert {POD_CIDR, SERVICE_CIDR} <= set(peer["ipBlock"]["except"])   # never a pod or a Service directly
-            allowed.append(("outside", tuple(ports)))
+            allowed.append(("internet", tuple(ports)))
         else:
             ns = (peer.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name", "opsmesh")
             app = peer["podSelector"]["matchLabels"]
@@ -373,7 +377,7 @@ def test_cluster_agents_may_connect_only_to_the_gateway_dns_jaeger_ingest_and_ou
         ("opsmesh", ("gateway",), (8300,)),
         ("kube-system", ("kube-dns",), (53, 53)),
         ("observability", ("jaeger",), (4318,)),
-        ("outside", (443, 11434)),
+        ("internet", (443,)),
     ], key=str)
     agent_pods = [deployment(n) for n in AGENT_PODS]
     assert all(d["spec"]["template"]["metadata"]["labels"]["opsmesh.io/agent"] == "true" for d in agent_pods)
@@ -390,3 +394,92 @@ def test_cluster_jaeger_query_api_is_for_grafana_and_this_machine_only():
                 peer["ipBlock"]["cidr"] == "0.0.0.0/0" and POD_CIDR in peer["ipBlock"]["except"]), peer
         if "namespaceSelector" in peer:   # OpsMesh pods, agents included: spans in, nothing else
             assert ports == {4318}
+
+
+# ---------- agents reach the internet, not the node, the host or the Kubernetes API ----------
+
+NOT_INTERNET = {   # what agents must never reach on 443, whatever Docker picked at runtime
+    "pod": "10.42.7.9", "Service": "10.43.0.1", "k3d node (Docker network)": "172.18.0.2",
+    "another Docker network": "172.29.0.3", "Docker Desktop host": "192.168.65.254", "older Docker Desktop host": "192.168.65.2",
+    "LAN": "192.168.1.20", "loopback": "127.0.0.1", "metadata": "169.254.169.254", "CGNAT": "100.64.0.1",
+}
+
+
+def test_cluster_agents_reach_443_on_public_addresses_only():
+    block = egress_ranges.internet_rule({"spec": policies()["agents-egress"]})
+    for what, ip in NOT_INTERNET.items():
+        assert egress_ranges.excluded(block, ip), f"agents could reach the {what} ({ip}) on 443"
+    for public in ("142.250.74.106", "34.117.59.81", "1.1.1.1"):   # e.g. Google's APIs
+        assert not egress_ranges.excluded(block, public), public
+    # every exception is a non-public range, so nothing on the internet is cut off by mistake
+    assert all(not (n := ipaddress.ip_network(e)).is_global or n.is_multicast for e in block["except"]), block["except"]
+
+
+def test_cluster_agents_reach_ollama_on_one_address_closed_until_cluster_up_sets_it():
+    spec = policies()["agents-egress-ollama"]
+    assert spec["podSelector"] == {"matchLabels": {"opsmesh.io/agent": "true"}} and spec["policyTypes"] == ["Egress"]
+    (rule,) = spec["egress"]
+    assert rule["ports"] == [{"port": 11434}]
+    (peer,) = rule["to"]
+    placeholder = ipaddress.ip_network(peer["ipBlock"]["cidr"])
+    assert placeholder.prefixlen == 32 and placeholder.subnet_of(ipaddress.ip_network("192.0.2.0/24"))   # TEST-NET-1
+    assert "except" not in peer["ipBlock"]
+    up = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    assert "egress_ranges.py" in up and "patch networkpolicy agents-egress-ollama" in up
+    assert up.index("egress_ranges.py") < up.index("patch networkpolicy agents-egress-ollama")
+
+
+def test_cluster_up_refuses_node_or_host_ips_the_443_rule_would_let_agents_reach():
+    policy = {"spec": policies()["agents-egress"]}
+    assert egress_ranges.check(policy, "192.168.65.254", ["172.18.0.2"]) == []
+    assert egress_ranges.check(policy, "-", ["172.18.0.2"]) == []   # host not resolved: Ollama stays closed
+    assert "node 8.8.4.4" in " ".join(egress_ranges.check(policy, "192.168.65.254", ["8.8.4.4"]))
+    assert "public address" in " ".join(egress_ranges.check(policy, "8.8.8.8", ["172.18.0.2"]))
+    assert "no node IP" in " ".join(egress_ranges.check(policy, "-", []))
+    # the Phase 4 rule (pod and Service CIDRs only) would have let agents reach the node and the host
+    old = {"spec": {"egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": [POD_CIDR, SERVICE_CIDR]}}],
+                                "ports": [{"port": 443}]}]}}
+    problems = " ".join(egress_ranges.check(old, "192.168.65.254", ["172.18.0.2"]))
+    assert "node 172.18.0.2" in problems and "host" in problems and "metadata" in problems
+
+
+def test_egress_ranges_prints_the_ollama_cidr_or_fails(capsys):
+    policy = json.dumps({"spec": policies()["agents-egress"]})
+    assert egress_ranges.main([policy, "192.168.65.254", "172.18.0.2"]) == 0
+    assert egress_ranges.main([policy, "-", "172.18.0.2"]) == 0
+    assert egress_ranges.main([policy, "8.8.8.8", "172.18.0.2"]) == 1
+    assert capsys.readouterr().out.splitlines()[:2] == ["192.168.65.254/32", "-"]
+
+
+API_USERS = {"k8s-mcp", "prometheus", "kube-state-metrics"}   # the only pods that talk to the Kubernetes API
+
+
+def pod_templates():
+    for path, obj in objects():
+        if obj["kind"] in ("Deployment", "StatefulSet", "DaemonSet", "Job"):
+            yield path, obj["metadata"]["name"], obj["spec"]["template"]["spec"]
+        elif obj["kind"] == "CronJob":
+            yield path, obj["metadata"]["name"], obj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        else:
+            assert obj["kind"] != "Pod", f"{path}: a bare Pod"
+
+
+def test_only_pods_that_need_the_kubernetes_api_get_a_service_account_token():
+    seen = set()
+    for path, name, spec in pod_templates():
+        seen.add(name)
+        if name in API_USERS:   # its own ServiceAccount (bound by Roles in shop-access.yaml), never "default"
+            assert spec.get("serviceAccountName") == name, (path, name)
+            assert spec.get("automountServiceAccountToken") is not False, (path, name)
+        else:
+            assert spec.get("automountServiceAccountToken") is False, f"{path}: {name} would get a token it does not need"
+            assert spec.get("serviceAccountName", "default") == "default", (path, name)
+    assert API_USERS | set(AGENT_PODS) | {"gateway", "approvals-bot", "metrics-mcp", "logs-mcp"} <= seen
+
+
+def test_check_netpol_probes_the_kubernetes_api_the_node_the_host_and_the_internet():
+    script = (ROOT / "scripts/check_netpol.sh").read_text(encoding="utf-8")
+    for probe in ('BLOCKED "$dep -> Kubernetes API (kubernetes.default)"', 'BLOCKED "$dep -> Kubernetes API by Service IP',
+                  "for port in 443 6443 10250", 'BLOCKED "$dep -> host $HOST_IP:443"', 'BLOCKED "$dep -> metadata address',
+                  'REACHED "$dep -> internet on 443', 'no_token "$dep" "$ctr" no', "no_token k8s-mcp k8s-mcp yes"):
+        assert probe in script, probe

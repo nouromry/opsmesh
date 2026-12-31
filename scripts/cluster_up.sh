@@ -118,6 +118,22 @@ kubectl apply -k k8s
 for ns in shop observability opsmesh; do
   for d in $(kubectl -n "$ns" get deploy -o name); do kubectl -n "$ns" rollout status "$d" --timeout=180s; done
 done
+# Agent egress: the node and host IPs must sit inside the ranges agents may not reach on 443, and
+# Ollama's port opens on the host's address only (scripts/egress_ranges.py, run in the gateway pod).
+gw_exec() { kubectl -n opsmesh exec -i deploy/gateway -c gateway -- "$@"; }
+host_ip=$(gw_exec python -c "import socket; print(socket.gethostbyname('host.docker.internal'))" 2>/dev/null | tr -d '\r')
+node_ips=$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{end}')
+if ! ollama=$(gw_exec python - "$(kubectl -n opsmesh get networkpolicy agents-egress -o json)" "${host_ip:--}" $node_ips \
+              < scripts/egress_ranges.py | tr -d '\r'); then
+  echo "Agent egress check failed, the cluster is not safe to use:"; echo "$ollama"; exit 1
+fi
+if [ "$ollama" = "-" ]; then
+  echo "Agent egress: internet on 443 only. host.docker.internal did not resolve: Ollama stays closed."
+else
+  kubectl -n opsmesh patch networkpolicy agents-egress-ollama --type=merge \
+    --patch "{\"spec\":{\"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$ollama\"}}],\"ports\":[{\"port\":11434}]}]}}" >/dev/null
+  echo "Agent egress: internet on 443 only (nodes $node_ips and host $host_ip excluded); Ollama on $ollama port 11434 only."
+fi
 if [ -f .env.slack ]; then
   kubectl -n opsmesh scale deploy/approvals-bot --replicas=1 >/dev/null
   kubectl -n opsmesh rollout status deploy/approvals-bot --timeout=120s

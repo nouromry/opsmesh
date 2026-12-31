@@ -34,9 +34,14 @@ spec:
   podSelector: {matchLabels: {app: approvals-bot}}
   policyTypes: [Ingress]
 ---
-# Where an agent may connect: the gateway, DNS, Jaeger's OTLP port, and outside the cluster on 443
-# (LLM APIs) and 11434 (Ollama on the host). Never another pod or Service directly: not an MCP
-# server, not another agent, not Loki or Prometheus, not Jaeger's query API.
+# Where an agent may connect: the gateway, DNS, Jaeger's OTLP port, and the internet on 443 (LLM
+# APIs). Never another pod or Service directly: not an MCP server, not another agent, not Loki or
+# Prometheus, not Jaeger's query API, and not the Kubernetes API (kubernetes.default, node:6443).
+# "The internet" is every address except the non-public ranges below. They cover what the manifest
+# cannot know in advance: the pod (10.42/16) and Service (10.43/16) CIDRs, the k3d node IPs (a Docker
+# network in 172.16/12), Docker Desktop's host IP (192.168.65.x), this machine's LAN, loopback and the
+# 169.254.169.254 metadata address. cluster_up.sh checks the real node and host IPs fall inside them
+# (scripts/egress_ranges.py). Ollama on 11434 is the next policy: one host IP, nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -53,5 +58,28 @@ spec:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: observability}},
             podSelector: {matchLabels: {app: jaeger}}}]
       ports: [{port: 4318}]
-    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.42.0.0/16, 10.43.0.0/16]}}]   # k3s pod and Service CIDRs
-      ports: [{port: 443}, {port: 11434}]
+    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [
+            10.0.0.0/8,                                  # private: k3s pods 10.42/16 and Services 10.43/16
+            100.64.0.0/10,                               # carrier-grade NAT
+            127.0.0.0/8,                                 # loopback
+            169.254.0.0/16,                              # link-local, cloud metadata
+            172.16.0.0/12,                               # private: Docker networks, the k3d node
+            192.0.0.0/24, 192.0.2.0/24,                  # IETF protocol assignments, TEST-NET-1
+            192.168.0.0/16,                              # private: Docker Desktop's host, the LAN
+            198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,   # benchmarking, TEST-NET-2 and -3
+            224.0.0.0/4, 240.0.0.0/4]}}]                 # multicast, reserved
+      ports: [{port: 443}]
+---
+# Ollama on this machine: port 11434 on one address, the host's as the pods resolve
+# host.docker.internal. The manifest names 192.0.2.1 (TEST-NET-1, unreachable), so the rule is closed
+# until cluster_up.sh puts the host's /32 here, and closed again if the manifests are re-applied alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-egress-ollama
+spec:
+  podSelector: {matchLabels: {opsmesh.io/agent: "true"}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: 192.0.2.1/32}}]
+      ports: [{port: 11434}]

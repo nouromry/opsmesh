@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,12 @@ RELAY_TTL_S = 60
 
 
 class RelayClient:
-    def __init__(self, gateway_url: str, name: str, private_pem: bytes, transport: httpx.BaseTransport | None = None):
+    def __init__(self, gateway_url: str, name: str, private_pem: bytes, transport: httpx.BaseTransport | None = None,
+                 clock: Callable[[], float] = time.time):
         self.url = gateway_url.rstrip("/")
         self.name = name
         self._key = private_pem
+        self.clock = clock   # tests share one fake clock with the gateway
         self.http = httpx.Client(transport=transport, timeout=30)
 
     @classmethod
@@ -33,7 +36,7 @@ class RelayClient:
         return cls(env.get("GATEWAY_URL", "http://gateway:8300"), name, (key_dir / f"{name}.pem").read_bytes())
 
     def token(self) -> str:
-        now = int(time.time())
+        now = int(self.clock())
         return jwt.encode({"iss": RELAY_ISSUER, "sub": self.name, "aud": AUDIENCE, "kind": "relay", "iat": now,
                            "exp": now + RELAY_TTL_S, "jti": uuid.uuid4().hex}, self._key, algorithm="ES256",
                           headers={"kid": self.name, "typ": "JWT"})

@@ -2,12 +2,14 @@
 
 The bot runs as it does in its pod: its own relay key, sync HTTP to the gateway. Its calls run in a
 worker thread, and its transport hops back into the test's event loop where the gateway runs.
+
+Time is a fake clock shared by the gateway and the bot's relay tokens: it moves only when a test
+moves it, so a slow or paused machine cannot expire a token, a dry-run or an approval mid-test.
 """
 
 from __future__ import annotations
 
 import json
-import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 
@@ -26,6 +28,19 @@ from tests.gateway_kit import GATEWAY, call_body, dry_run, make_gateway, make_ke
 pytestmark = [pytest.mark.anyio, pytest.mark.opa]
 NOUR, BOB, STRANGER = "U0NOUR", "U0BOB", "U0STRANGER"
 CHANNEL = "C0APPROVALS"
+
+
+class Clock:
+    """Starts at a fixed time (tokens carry it as iat/exp) and moves only when told to."""
+
+    def __init__(self, start: float = 1_800_000_000.0):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
 
 
 class FakeSlack:
@@ -103,13 +118,18 @@ async def router(keydir, kube):
 
 
 @pytest.fixture
-def gw(tmp_path, keydir, router, opa_url):
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def gw(tmp_path, keydir, router, opa_url, clock):
     approvers = tmp_path / "approvers.json"
     approvers.write_text(json.dumps({"slack": {
         NOUR: {"name": "Nour", "human": "alice", "max_risk": "high"},
         BOB: {"name": "Bob", "human": "bob", "max_risk": "medium"},
     }}), encoding="utf-8")
-    g = make_gateway(tmp_path, make_keys(keydir), OpaPolicy(opa_url), router)
+    g = make_gateway(tmp_path, make_keys(keydir), OpaPolicy(opa_url), router, clock=clock)
     g.approvers.path = approvers
     g.relay_confirm_risks = confirm_risks(Path(__file__).parents[1] / "policies")   # as in production
     return g
@@ -122,7 +142,7 @@ def slack():
 
 def new_bot(gw, keydir, slack) -> ApprovalsBot:
     pem = (keydir / "relays" / "approvals-bot" / "approvals-bot.pem").read_bytes()
-    client = RelayClient(GATEWAY, "approvals-bot", pem, transport=LoopBridge(gw.app()))
+    client = RelayClient(GATEWAY, "approvals-bot", pem, transport=LoopBridge(gw.app()), clock=gw.clock)
     return ApprovalsBot(slack, client, "#opsmesh-approvals", "http://localhost:8300/dashboard")
 
 
@@ -239,7 +259,7 @@ async def test_an_expired_approval_updates_the_message_and_cannot_be_clicked(gw,
     approval_id = await hold(gw, "restart_deployment", {"name": "checkout"})
     await run(bot.sync)
     ts = slack.posts[0]
-    gw.approvals.items[approval_id].expires_at = time.time() - 1
+    gw.clock.advance(gw.approvals.items[approval_id].expires_at - gw.clock() + 1)   # past its expiry
     await run(bot.sync)
     assert slack.updates == [ts] and "Expired" in slack.text_of(ts)
     await run(bot.on_button, click(slack, ts, BOB, value=json.dumps(
@@ -274,7 +294,7 @@ async def test_high_risk_opens_a_modal_and_needs_the_typed_name(gw, bot, slack, 
 
 
 async def test_separation_of_duties_refuses_the_starter_in_slack(gw, bot, slack, kube):
-    gw.store.incident_started("inc-1", "alice", time.time())   # Nour is alice
+    gw.store.incident_started("inc-1", "alice", gw.clock())   # Nour is alice
     await hold(gw)
     await run(bot.sync)
     await run(bot.on_button, click(slack, slack.posts[0], NOUR))

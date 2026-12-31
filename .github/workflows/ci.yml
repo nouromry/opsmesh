@@ -9,7 +9,7 @@ jobs:
         with: {python-version: "3.12"}
       - name: Install OPA (SHA256-checked)
         run: |
-          BIN_DIR="$HOME/bin" ./scripts/get_opa.sh
+          BIN_DIR="$HOME/bin" bash scripts/get_opa.sh
           echo "$HOME/bin" >> "$GITHUB_PATH"
       - name: Policy checks
         run: |

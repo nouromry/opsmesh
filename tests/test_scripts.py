@@ -88,6 +88,29 @@ def test_scenarios_match_chaos_sh():
         assert ("k8s_only" in body) == scenario.k8s_only, name
 
 
+def test_shell_scripts_are_executable_in_git():
+    """CI calls them with bash, but people run ./scripts/x.sh: a lost executable bit must fail here."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).parents[1]
+    if not shutil.which("git") or not (root / ".git").exists():
+        pytest.skip("not a git checkout")
+    out = subprocess.run(["git", "ls-files", "-s", "--", "scripts/*.sh"], cwd=root,
+                         capture_output=True, text=True, check=True).stdout
+    modes = {line.split("\t", 1)[1]: line.split()[0] for line in out.splitlines()}
+    assert len(modes) >= 6, modes
+    assert {path: mode for path, mode in modes.items() if mode != "100755"} == {}
+
+
+def test_ci_calls_scripts_through_bash():
+    from pathlib import Path
+
+    ci = (Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "scripts/get_opa.sh" in ci
+    assert "./scripts/" not in ci
+
 
 def test_reset_removes_env_that_scenarios_patch_in():
     """`kubectl apply` keeps fields it did not set, so reset alone left BAD_RELEASE=true on inventory

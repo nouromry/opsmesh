@@ -242,6 +242,31 @@ def test_slack_tokens_never_reach_the_agents():
     assert ".env.slack" in ignored and "config/approvers.json" in ignored
 
 
+def test_only_the_approvals_bot_ever_gets_the_slack_tokens():
+    """.env.slack: ignored by git, never in a build context, read by one compose service and one Secret,
+    and that Secret is mounted by the bot's pod only."""
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+    assert ".env.slack" in ignored
+    context = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
+    assert {".env", ".env.*", ".keys", "config/approvers.json"} <= set(context)   # Docker patterns match exactly
+    for dockerfile in ROOT.glob("**/Dockerfile"):
+        if ".venv" in dockerfile.parts or "node_modules" in dockerfile.parts:
+            continue
+        for line in dockerfile.read_text(encoding="utf-8").splitlines():
+            assert not re.match(r"\s*(COPY|ADD)\s+(--\S+\s+)*\.\s", line + " "), f"{dockerfile}: {line} copies everything"
+            assert ".env" not in line or not line.lstrip().startswith(("COPY", "ADD")), f"{dockerfile}: {line}"
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    readers = {name for name, svc in compose["services"].items()
+               if ".env.slack" in json.dumps(svc.get("env_file", [])) or "SLACK_" in json.dumps(svc.get("environment", {}))}
+    assert readers == {"approvals-bot"}
+    assert ".env\"" not in json.dumps(compose["services"]["approvals-bot"].get("env_file"))   # nor the agents' .env
+    holders = {obj["metadata"]["name"] for _, obj in objects() if "slack-tokens" in json.dumps(obj)}
+    assert holders == {"approvals-bot"}
+    script = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    reads = [line.strip() for line in script.splitlines() if "--from-env-file=.env.slack" in line]
+    assert reads == ["secret slack-tokens --from-env-file=.env.slack"]
+
+
 def test_the_gateway_ships_its_log_and_checkpoints_to_loki():
     assert env_of("gateway")["LOKI_URL"] == "http://loki.observability:3100"
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))

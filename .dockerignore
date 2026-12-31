@@ -1,5 +1,7 @@
 .git
 .env
+.env.*
+config/approvers.json
 .venv
 **/__pycache__
 .pytest_cache

@@ -6,4 +6,5 @@ resources:
   - k8s-mcp.yaml
   - agents.yaml
   - gateway.yaml
+  - approvals-bot.yaml      # Slack approvals (Phase 5); started by cluster_up.sh when .env.slack exists
   - network-policies.yaml   # only the gateway reaches MCP servers and agents

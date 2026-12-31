@@ -122,6 +122,23 @@ services:
     volumes: ["./policies:/policies:ro"]
     restart: unless-stopped
 
+  # ---------- Slack approvals bot (Phase 5). Only with: docker compose --profile slack up -d ----------
+  approvals-bot:
+    profiles: [slack]
+    build: {context: ., dockerfile: approvals_bot/Dockerfile}
+    image: opsmesh-approvals-bot
+    env_file: [{path: .env.slack, required: false}]   # the Slack tokens: this service only, never .env
+    environment:
+      GATEWAY_URL: http://gateway:8300
+      RELAY_KEY_DIR: /run/opsmesh/keys
+      DASHBOARD_URL: http://localhost:8300/dashboard
+    user: "10001:10001"
+    volumes:
+      - {type: volume, source: runtime-keys, target: /run/opsmesh/keys, read_only: true,
+         volume: {subpath: relays/approvals-bot}}
+    depends_on: [gateway]
+    restart: unless-stopped
+
   # ---------- AI agents (A2A). Reached only through the gateway; each holds only its own key ----------
   metrics-agent:
     <<: *agent

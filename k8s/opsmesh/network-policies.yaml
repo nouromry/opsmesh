@@ -24,3 +24,12 @@ spec:
   ingress:
     - from: [{podSelector: {matchLabels: {app: gateway}}}]
       ports: [{port: 8201}, {port: 8202}, {port: 8203}, {port: 8204}]
+---
+# The approvals bot uses Socket Mode: it only connects out. Nothing may connect to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: approvals-bot-no-ingress
+spec:
+  podSelector: {matchLabels: {app: approvals-bot}}
+  policyTypes: [Ingress]

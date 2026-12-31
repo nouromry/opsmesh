@@ -27,7 +27,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
       containers:
         - name: agents
-          image: opsmesh/agents:0.4.0
+          image: opsmesh/agents:0.5.0
           imagePullPolicy: IfNotPresent
           command: [python, -m, agents.run_all]
           envFrom:
@@ -89,7 +89,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
       containers:
         - name: agent
-          image: opsmesh/agents:0.4.0
+          image: opsmesh/agents:0.5.0
           imagePullPolicy: IfNotPresent
           command: [python, -m, agents.run_all]
           envFrom:

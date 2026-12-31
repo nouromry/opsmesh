@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "anyio>=4", "fastapi>=0.115", "prometheus_client>=0.21", "pyyaml>=6"]
+dev = ["pytest>=8", "anyio>=4", "fastapi>=0.115", "prometheus_client>=0.21", "pyyaml>=6",
+       "slack_bolt==1.30.0", "slack_sdk==3.53.0"]   # approvals_bot/ (its image pins the same)
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -42,7 +42,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
       containers:
         - name: gateway
-          image: opsmesh/gateway:0.4.0
+          image: opsmesh/gateway:0.5.0
           imagePullPolicy: IfNotPresent
           env:
             - {name: GOVERNANCE_MODE, value: enforce}

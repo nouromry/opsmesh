@@ -10,3 +10,4 @@ dist/
 eval_results.json
 .keys/
 config/approvers.json
+.env.slack

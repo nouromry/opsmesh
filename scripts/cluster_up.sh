@@ -15,8 +15,9 @@ K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.37.4-k3s1}   # keep in step with the kubec
 SHOP_IMAGE=opsmesh/shop:1.0.0
 # Built here and imported into the node. Public images (Prometheus, Loki, Grafana,
 # kube-state-metrics; pinned in k8s/) are pulled by the node itself.
-GATEWAY_IMAGE=opsmesh/gateway:0.4.0
-IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.4.0 opsmesh/agents:0.4.0 "$GATEWAY_IMAGE")
+GATEWAY_IMAGE=opsmesh/gateway:0.5.0
+IMAGES=("$SHOP_IMAGE" opsmesh/shop:1.1.0 opsmesh/loadgen:1.0.0 opsmesh/mcp:0.5.0 opsmesh/agents:0.5.0 "$GATEWAY_IMAGE"
+        opsmesh/approvals-bot:0.5.0)
 
 # Every kubectl call names the context, so the user's current kubectl context is never changed.
 kubectl() { command kubectl --context "k3d-$CLUSTER" "$@"; }
@@ -36,6 +37,17 @@ for c in ${PAUSE_CONTAINERS:-}; do
   fi
 done
 
+# Build first, while the cluster is not running yet: building next to a running cluster left
+# under 500 MB free on the 16 GB development machine.
+echo "building images"
+docker build -q -t "$SHOP_IMAGE" services/shop >/dev/null
+docker tag "$SHOP_IMAGE" opsmesh/shop:1.1.0   # same code; the "bad_deploy" scenario enables its bug by env
+docker build -q -t opsmesh/loadgen:1.0.0 loadgen >/dev/null
+docker build -q -t opsmesh/mcp:0.5.0 -f mcp_servers/Dockerfile . >/dev/null
+docker build -q -t opsmesh/agents:0.5.0 -f agents/Dockerfile . >/dev/null
+docker build -q -t "$GATEWAY_IMAGE" -f gateway/Dockerfile . >/dev/null
+docker build -q -t opsmesh/approvals-bot:0.5.0 -f approvals_bot/Dockerfile . >/dev/null
+
 if k3d cluster get "$CLUSTER" >/dev/null 2>&1 \
    && ! docker inspect -f '{{json .HostConfig.PortBindings}}' "k3d-$CLUSTER-server-0" 2>/dev/null | grep -q 30830; then
   echo "The cluster was made before Phase 4 (no gateway port). Run ./scripts/cluster_down.sh first."
@@ -51,14 +63,6 @@ if ! k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
     -p "127.0.0.1:8300:30830@server:0:direct" -p "127.0.0.1:9090:30090@server:0:direct" \
     -p "127.0.0.1:3000:30300@server:0:direct"
 fi
-
-echo "building images"
-docker build -q -t "$SHOP_IMAGE" services/shop >/dev/null
-docker tag "$SHOP_IMAGE" opsmesh/shop:1.1.0   # same code; the "bad_deploy" scenario enables its bug by env
-docker build -q -t opsmesh/loadgen:1.0.0 loadgen >/dev/null
-docker build -q -t opsmesh/mcp:0.4.0 -f mcp_servers/Dockerfile . >/dev/null
-docker build -q -t opsmesh/agents:0.4.0 -f agents/Dockerfile . >/dev/null
-docker build -q -t "$GATEWAY_IMAGE" -f gateway/Dockerfile . >/dev/null
 
 # Keys: made inside the gateway image, so the host needs no Python packages. Existing keys are kept.
 mkdir -p .keys
@@ -86,6 +90,11 @@ secret() { kubectl -n opsmesh create secret generic "$@" --dry-run=client -o yam
 secret gateway-keys --from-file=.keys/gateway
 secret agent-keys-readonly $(for a in incident-commander metrics-agent logs-agent; do echo "--from-file=.keys/agents/$a/$a.pem"; done)
 secret agent-key-remediation --from-file=.keys/agents/remediation-agent/remediation-agent.pem
+secret relay-key-approvals-bot --from-file=.keys/relays/approvals-bot/approvals-bot.pem   # the bot's own key only
+# Slack tokens: from .env.slack (never .env, which every agent reads), into the bot's pod only.
+if [ -f .env.slack ]; then
+  secret slack-tokens --from-env-file=.env.slack
+fi
 kubectl -n opsmesh create configmap opa-policies --from-file=policies/gateway.rego --from-file=policies/data.json \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # The Slack approver allow-list belongs to the gateway (the bot never sees it). No file: nobody may approve from Slack.
@@ -103,6 +112,12 @@ kubectl apply -k k8s
 for ns in shop observability opsmesh; do
   for d in $(kubectl -n "$ns" get deploy -o name); do kubectl -n "$ns" rollout status "$d" --timeout=180s; done
 done
+if [ -f .env.slack ]; then
+  kubectl -n opsmesh scale deploy/approvals-bot --replicas=1 >/dev/null
+  kubectl -n opsmesh rollout status deploy/approvals-bot --timeout=120s
+else
+  echo "No .env.slack: the Slack approvals bot stays off (approve with scripts/approve.py)."
+fi
 echo
 # The policy is read when OPA starts: restart the pod so a changed policy takes effect.
 kubectl -n opsmesh rollout restart deploy/gateway >/dev/null && kubectl -n opsmesh rollout status deploy/gateway --timeout=120s

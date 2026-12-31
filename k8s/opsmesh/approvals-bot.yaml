@@ -1,0 +1,41 @@
+# The Slack approvals bot (identity "approval-relay"). Socket Mode: it only connects out (to Slack
+# and to the gateway), and accepts no connection (NetworkPolicy approvals-bot-no-ingress).
+# replicas 0 here: scripts/cluster_up.sh starts it when .env.slack exists (Secret slack-tokens).
+# It holds its own relay key and the Slack tokens, nothing else: no human key, no agent key, and
+# not the approver allow-list (that is the gateway's).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: approvals-bot
+  labels: {app: approvals-bot}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: approvals-bot}}
+  template:
+    metadata:
+      labels: {app: approvals-bot}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: approvals-bot
+          image: opsmesh/approvals-bot:0.5.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: GATEWAY_URL, value: "http://gateway:8300"}
+            - {name: RELAY_KEY_DIR, value: /run/opsmesh/keys}
+            - {name: DASHBOARD_URL, value: "http://localhost:8300/dashboard"}
+          envFrom:
+            - secretRef: {name: slack-tokens}   # SLACK_BOT_TOKEN, SLACK_APP_TOKEN, SLACK_CHANNEL
+          resources:
+            requests: {cpu: 10m, memory: 48Mi}
+            limits: {memory: 96Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: key, mountPath: /run/opsmesh/keys, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: key
+          secret: {secretName: relay-key-approvals-bot, defaultMode: 0440}   # group-readable by fsGroup only
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}

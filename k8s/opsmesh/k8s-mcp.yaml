@@ -21,7 +21,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
       containers:
         - name: k8s-mcp
-          image: opsmesh/mcp:0.4.0
+          image: opsmesh/mcp:0.5.0
           imagePullPolicy: IfNotPresent
           command: [python, -m, mcp_servers.k8s.server]
           env:

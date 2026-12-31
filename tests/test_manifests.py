@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).parents[1]
 K8S = ROOT / "k8s"
-MEMORY_BUDGET_MI = 2900  # sum of all memory limits (real use is about 1.9 GB); the target machine has ~4 GB free
+MEMORY_BUDGET_MI = 3200  # sum of all memory limits (real use about 2 GB); the target machine has ~4 GB free
 
 
 def objects():
@@ -118,7 +118,8 @@ AGENT_PODS = {"agents-readonly": {"incident-commander", "metrics-agent", "logs-a
 
 def test_only_the_gateway_reaches_mcp_servers_and_agents():
     policies = {o["metadata"]["name"]: o["spec"] for _, o in objects() if o["kind"] == "NetworkPolicy"}
-    assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only"}
+    assert set(policies) == {"mcp-servers-from-gateway-only", "agents-from-gateway-only", "approvals-bot-no-ingress"}
+    policies.pop("approvals-bot-no-ingress")   # tested with the bot: no ingress at all
     mcp = policies["mcp-servers-from-gateway-only"]
     assert mcp["podSelector"]["matchExpressions"][0]["values"] == ["metrics-mcp", "logs-mcp", "k8s-mcp"]
     for spec in policies.values():
@@ -197,6 +198,36 @@ def test_opa_is_a_localhost_sidecar_and_the_gateway_fails_closed():
     assert gateway["readinessProbe"]["httpGet"]["path"] == "/ready"
     volumes = {v["name"]: v for v in gw["spec"]["template"]["spec"]["volumes"]}
     assert "persistentVolumeClaim" in volumes["data"]  # the decision log outlives the pod
+
+
+def test_the_approvals_bot_holds_only_its_key_and_the_slack_tokens_and_accepts_no_connection():
+    bot = deployment("approvals-bot")
+    spec = bot["spec"]["template"]["spec"]
+    assert bot["spec"]["replicas"] == 0   # cluster_up.sh starts it only when .env.slack exists
+    assert spec["automountServiceAccountToken"] is False
+    secrets = {v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v}
+    (c,) = spec["containers"]
+    secrets |= {e["secretRef"]["name"] for e in c.get("envFrom", [])}
+    assert secrets == {"relay-key-approvals-bot", "slack-tokens"}
+    assert "ports" not in c and c["securityContext"]["readOnlyRootFilesystem"] is True
+    policies = {o["metadata"]["name"]: o for _, o in objects() if o["kind"] == "NetworkPolicy"}
+    no_ingress = policies["approvals-bot-no-ingress"]["spec"]
+    assert no_ingress["podSelector"] == {"matchLabels": {"app": "approvals-bot"}} and "ingress" not in no_ingress
+    script = (ROOT / "scripts/cluster_up.sh").read_text(encoding="utf-8")
+    assert "--from-env-file=.env.slack" in script and "approvals-bot.pem" in script
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    svc = compose["services"]["approvals-bot"]
+    assert svc["profiles"] == ["slack"] and svc["env_file"] == [{"path": ".env.slack", "required": False}]
+    assert [v["volume"]["subpath"] for v in svc["volumes"]] == ["relays/approvals-bot"] and "ports" not in svc
+
+
+def test_slack_tokens_never_reach_the_agents():
+    """Agents read .env (env_file, Secret llm-env); the Slack tokens live in .env.slack."""
+    example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "SLACK_BOT_TOKEN=" not in example and "xoxb" not in example
+    assert "SLACK_BOT_TOKEN=" in (ROOT / ".env.slack.example").read_text(encoding="utf-8")
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+    assert ".env.slack" in ignored and "config/approvers.json" in ignored
 
 
 def test_the_gateway_ships_its_log_and_checkpoints_to_loki():
